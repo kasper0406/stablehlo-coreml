@@ -11,9 +11,16 @@ from coremltools.converters.mil.testing_utils import (
     assert_model_is_valid,
     get_op_types_in_program,
 )
+from jax._src.interpreters import mlir as jax_mlir
+from jax._src.lib.mlir import ir
 
 from tests.passes.helpers import apply_pass
-from tests.utils import get_model_instruction_types, run_and_compare, run_and_compare_jit_lowering
+from tests.utils import (
+    get_model_instruction_types,
+    run_and_compare,
+    run_and_compare_hlo_module,
+    run_and_compare_jit_lowering,
+)
 
 PASS_NAME = "common::fuse_gelu_erfc"
 INV_SQRT2 = 1.0 / math.sqrt(2.0)
@@ -213,23 +220,58 @@ class TestFuseGeluErfcEndToEnd:
     """End-to-end tests going through the real converter + pipeline."""
 
     @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float16])
-    def test_exact_gelu_via_jit_lowering(self, dtype):
-        """The `jax.jit(...).lower()` path keeps `chlo.erfc`, which becomes `1 - erf`.
+    def test_exact_gelu_via_chlo_erfc(self, dtype):
+        """A module containing `0.5 * x * chlo.erfc(-x / sqrt(2))` fuses to `gelu`.
 
-        The fp16 case additionally covers the composite handler emitting its `1`
-        in the operand dtype; with an fp32 literal the model does not convert.
+        JAX >= 0.12 defaults `jax_accurate_default_erfc=True` and lowers
+        `lax.erfc` to a polynomial instead of `chlo.erfc`, so build the
+        `chlo.erfc` module directly to cover the composite handler + pass
+        end-to-end (including fp16 literal typing).
         """
         inputs = (jax.random.normal(jax.random.PRNGKey(0), (4, 16), dtype=dtype),)
         precision_loss = jnp.finfo(dtype).eps / jnp.finfo(jnp.float32).eps
-        cml_model = run_and_compare_jit_lowering(
-            lambda x: jax.nn.gelu(x, approximate=False),
+        mlir_dtype = "f32" if dtype == jnp.float32 else "f16"
+        mlir_text = f"""
+        module {{
+          func.func public @main(%arg0: tensor<4x16x{mlir_dtype}>) -> tensor<4x16x{mlir_dtype}> {{
+            %cst = stablehlo.constant dense<5.000000e-01> : tensor<{mlir_dtype}>
+            %0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<{mlir_dtype}>) -> tensor<4x16x{mlir_dtype}>
+            %1 = stablehlo.multiply %0, %arg0 : tensor<4x16x{mlir_dtype}>
+            %2 = stablehlo.negate %arg0 : tensor<4x16x{mlir_dtype}>
+            %cst_0 = stablehlo.constant dense<0.707106769> : tensor<{mlir_dtype}>
+            %3 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<{mlir_dtype}>) -> tensor<4x16x{mlir_dtype}>
+            %4 = stablehlo.multiply %2, %3 : tensor<4x16x{mlir_dtype}>
+            %5 = chlo.erfc %4 : tensor<4x16x{mlir_dtype}> -> tensor<4x16x{mlir_dtype}>
+            %6 = stablehlo.multiply %1, %5 : tensor<4x16x{mlir_dtype}>
+            return %6 : tensor<4x16x{mlir_dtype}>
+          }}
+        }}
+        """
+        context = jax_mlir.make_ir_context()
+        hlo_module = ir.Module.parse(mlir_text, context=context)
+        expected = np.asarray(jax.nn.gelu(inputs[0], approximate=False))
+        cml_model = run_and_compare_hlo_module(
+            hlo_module,
             inputs,
+            (expected,),
             atol=1e-04 * precision_loss,
             rtol=1e-05 * precision_loss,
         )
         ops = get_model_instruction_types(cml_model)
         assert ops.count("gelu") == 1
         assert "erf" not in ops
+
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float16])
+    def test_exact_gelu_via_jit_lowering(self, dtype):
+        """JAX >= 0.12 lowers `jax.nn.gelu(approximate=False)` via a polynomial using `stablehlo.fma`."""
+        inputs = (jax.random.normal(jax.random.PRNGKey(0), (4, 16), dtype=dtype),)
+        precision_loss = jnp.finfo(dtype).eps / jnp.finfo(jnp.float32).eps
+        run_and_compare_jit_lowering(
+            lambda x: jax.nn.gelu(x, approximate=False),
+            inputs,
+            atol=1e-04 * precision_loss,
+            rtol=1e-05 * precision_loss,
+        )
 
     def test_exact_gelu_via_jax_export(self):
         """`jax.export` expands `chlo.erfc` itself, so only the numerics are checked.
