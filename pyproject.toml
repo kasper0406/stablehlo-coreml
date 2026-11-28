@@ -21,9 +21,13 @@ classifiers = [
     "Topic :: Software Development"
 ]
 keywords=[ "stablehlo", "hlo", "xla", "coreml", "machinelearning", "ml", "coremltools", "converter", "neural" ]
-requires-python = ">=3.10,<3.14"
+# jax>=0.12.1 requires Python >=3.12; latest stable
+# coremltools (9.0) only ships wheels up to Python 3.13 (no cp314 wheel).
+requires-python = ">=3.12,<3.14"
 
 dependencies = [
+    # 9.0 is the latest stable release (9.1.dev1 is a pre-release) and has no
+    # Python 3.14 wheels, which keeps requires-python capped at <3.14.
     "coremltools>=9.0",
     "numpy~=2.0",
 
@@ -31,7 +35,8 @@ dependencies = [
     # However, the code relies on the mlir StableHLO python bindings, and currently they are not published to pip
     # and the only pre-built stand-alone library is only built for linux.
     # Onces https://github.com/openxla/stablehlo/issues/2346 is resolved, this dependency can be switch to stablehlo instead.
-    "jax>=0.9.1",
+    # >=0.12.1: the converter imports stablehlo.FmaOp, first exposed in jaxlib 0.12.1.
+    "jax>=0.12.1",
 ]
 
 [tool.hatch.version]
@@ -48,14 +53,13 @@ randomize = true
 parallel = true
 
 extra-dependencies = [
-    "pytest",
-    # flax < 0.12.9 fails to import against jax 0.11 (jax.experimental.hijax changes)
-    "flax>=0.12.9",
-    "flatbuffers",
-    "einops",
-    "pillow",
+    "pytest>=9.2.0",
+    "flax>=0.12.12",
+    "flatbuffers>=25.12.19",
+    "einops>=0.8.2",
+    "pillow>=13.0.0",
     "equinox>=0.13.8",
-    "pytest-cov",
+    "pytest-cov>=7.1.0",
 ]
 
 [tool.hatch.envs.test.scripts]
@@ -69,22 +73,21 @@ randomize = true
 parallel = true
 
 extra-dependencies = [
-    "pytest",
-    # TorchAX still imports aten.qr, which PyTorch 2.14 removed.
-    "torch>=2.13.0,<2.14.0",
-    "torchvision>=0.28.0,<0.29.0",
-    # torchax 0.0.13 imports removed PyTorch 2.13 named-tensor overloads
-    # (aten.prod.dim_Dimname) at module import. google/torchax#102 is on
-    # 0.0.14.dev* nightlies (no stable 0.0.14 yet). Pin the post-fix nightly
-    # exactly so hatch/pip will install the pre-release without --pre.
-    "torchax==0.0.14.dev20260903",
-    "flax>=0.12.9", # torchax wants flax to be installed; 0.12.9 needed for jax 0.11
-    "transformers>=5.12.0",
+    "pytest>=9.2.0",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    # torchax 0.0.13 (latest stable) imports removed PyTorch >=2.13 named-tensor
+    # overloads (aten.prod.dim_Dimname) at module import, and older 0.0.14.dev*
+    # nightlies referenced aten.qr (removed in PyTorch 2.14). Pin the latest
+    # working 0.0.14.dev* nightly exactly so hatch/pip installs it without --pre.
+    "torchax==0.0.14.dev20261128",
+    "flax>=0.12.12", # torchax wants flax to be installed
+    "transformers>=5.24.1",
 ]
 
 [tool.hatch.envs.lint]
 extra-dependencies = [
-    "ruff",
+    "ruff>=0.17.6",
 ]
 
 [tool.hatch.envs.lint.scripts]

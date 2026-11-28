@@ -202,6 +202,28 @@ def model_for_function(cml_model, function_name, compute_units=ct.ComputeUnit.CP
     )
 
 
+def release_coreml_proxy(cml_model) -> None:
+    """Synchronously destroy ``cml_model``'s native Core ML proxy on the calling thread.
+
+    Workaround for an upstream coremltools 9.0 bug (fixed after 9.0 in
+    https://github.com/apple/coremltools/pull/2829): ``PybindCompatibleArray``
+    retains input NumPy arrays without acquiring the GIL in its destructor. On
+    macOS 26, Core ML's ``MLE5ExecutionStream`` lingers for ~1 s
+    (``MLOptimizationHints.hotHandDuration``) after ``predict()`` and resets
+    bound inputs on a private GCD queue
+    (``com.apple.coreml.MLE5ExecutionStream.resetQueue``). If the caller has
+    already dropped its reference to the input array while the ``MLModel`` stays
+    alive, ``_PyObject_Free`` runs on that non-Python thread with a NULL
+    ``PyThreadState`` on Python 3.12+ and segfaults.
+
+    Clearing ``__proxy__`` tears down the native ``MLModel`` synchronously on
+    the Python thread (cancelling the lingering timer with the GIL held) while
+    leaving ``_mil_program`` and ``_spec`` intact for test assertions.
+    """
+    if getattr(cml_model, "__proxy__", None) is not None:
+        cml_model.__proxy__ = None
+
+
 def _compare_model_outputs(
     cml_model,
     inputs,
@@ -211,6 +233,8 @@ def _compare_model_outputs(
     rtol,
     state=None,
     expects_no_outputs=False,
+    release_proxy=False,
+    retained_inputs=None,
 ):
     """Predict with ``inputs`` and compare the results to ``expected_outputs``.
 
@@ -237,6 +261,8 @@ def _compare_model_outputs(
         input_name: _as_numpy(input_value)
         for input_name, input_value in zip(input_names, flat_inputs)
     }
+    if retained_inputs is not None:
+        retained_inputs.append(cml_input_key_values)
     cml_expected_outputs = {
         output_name: np.asarray(output_value)
         for output_name, output_value in zip(output_names, flat_expected)
@@ -246,14 +272,18 @@ def _compare_model_outputs(
         f"{output_names}, expected outputs: {flat_expected}"
     )
 
-    compare_backend(
-        cml_model,
-        cml_input_key_values,
-        cml_expected_outputs,
-        atol=atol,
-        rtol=rtol,
-        state=state,
-    )
+    try:
+        compare_backend(
+            cml_model,
+            cml_input_key_values,
+            cml_expected_outputs,
+            atol=atol,
+            rtol=rtol,
+            state=state,
+        )
+    finally:
+        if release_proxy:
+            release_coreml_proxy(cml_model)
 
 
 def run_and_compare_hlo_module(
@@ -272,7 +302,12 @@ def run_and_compare_hlo_module(
         compute_units=compute_units,
     )
 
-    _compare_model_outputs(cml_model, inputs, expected_outputs, atol=atol, rtol=rtol)
+    try:
+        _compare_model_outputs(
+            cml_model, inputs, expected_outputs, atol=atol, rtol=rtol, release_proxy=True
+        )
+    finally:
+        release_coreml_proxy(cml_model)
 
     return cml_model
 
@@ -462,44 +497,50 @@ def run_and_compare_stateful(
     )
 
     cml_state = cml_model.make_state()
-    for in_idx, name in state_names.items():
-        cml_state.write_state(name=name, value=_as_numpy(initial_inputs[in_idx]))
-
-    def run_step(args):
-        expected = _as_tuple(jax_func(*args))
-        # Outputs that update state are not exposed by the Core ML model
-        expected_tensor_outputs = [
-            value for i, value in enumerate(expected) if i not in state_outputs
-        ]
-        _compare_model_outputs(
-            cml_model,
-            [args[idx] for idx in nonstate_indices],
-            expected_tensor_outputs,
-            atol=atol,
-            rtol=rtol,
-            state=cml_state,
-            expects_no_outputs=expects_no_outputs,
-        )
-
+    retained_inputs = []
+    try:
         for in_idx, name in state_names.items():
-            np.testing.assert_allclose(
-                np.asarray(cml_state.read_state(name=name)),
-                np.asarray(expected[resolved_states[in_idx]]),
+            cml_state.write_state(name=name, value=_as_numpy(initial_inputs[in_idx]))
+
+        def run_step(args):
+            expected = _as_tuple(jax_func(*args))
+            # Outputs that update state are not exposed by the Core ML model
+            expected_tensor_outputs = [
+                value for i, value in enumerate(expected) if i not in state_outputs
+            ]
+            _compare_model_outputs(
+                cml_model,
+                [args[idx] for idx in nonstate_indices],
+                expected_tensor_outputs,
                 atol=atol,
                 rtol=rtol,
+                state=cml_state,
+                expects_no_outputs=expects_no_outputs,
+                retained_inputs=retained_inputs,
             )
-        return expected
 
-    outputs = run_step(initial_inputs)
-    for next_nonstate_inputs in subsequent_inputs:
-        next_args = [None] * len(initial_inputs)
-        nonstate_iter = iter(next_nonstate_inputs)
-        for i in range(len(initial_inputs)):
-            if i in resolved_states:
-                next_args[i] = outputs[resolved_states[i]]
-            else:
-                next_args[i] = next(nonstate_iter)
-        outputs = run_step(next_args)
+            for in_idx, name in state_names.items():
+                np.testing.assert_allclose(
+                    np.asarray(cml_state.read_state(name=name)),
+                    np.asarray(expected[resolved_states[in_idx]]),
+                    atol=atol,
+                    rtol=rtol,
+                )
+            return expected
+
+        outputs = run_step(initial_inputs)
+        for next_nonstate_inputs in subsequent_inputs:
+            next_args = [None] * len(initial_inputs)
+            nonstate_iter = iter(next_nonstate_inputs)
+            for i in range(len(initial_inputs)):
+                if i in resolved_states:
+                    next_args[i] = outputs[resolved_states[i]]
+                else:
+                    next_args[i] = next(nonstate_iter)
+            outputs = run_step(next_args)
+    finally:
+        release_coreml_proxy(cml_model)
+        retained_inputs.clear()
 
     return cml_model
 
@@ -535,6 +576,14 @@ def run_and_compare_symbolic(
     context = jax_mlir.make_ir_context()
     hlo_module = ir.Module.parse(exported.mlir_module(), context=context)
 
+    # Precompute JAX reference outputs before creating the Core ML model so
+    # per-shape JAX JIT compilation cannot stall past Core ML's ~1 s linger
+    # timer between predictions (see release_coreml_proxy).
+    expected_by_shape = [
+        (_as_tuple(concrete_inputs), jax_func(*_as_tuple(concrete_inputs)))
+        for concrete_inputs in test_shapes
+    ]
+
     def build_ct_inputs(mil_program):
         # Build ct.TensorType inputs with RangeDim for symbolic dimensions
         ct_inputs = []
@@ -557,14 +606,19 @@ def run_and_compare_symbolic(
         ct_inputs=build_ct_inputs,
     )
 
-    for concrete_inputs in test_shapes:
-        concrete_inputs = _as_tuple(concrete_inputs)
-        _compare_model_outputs(
-            cml_model,
-            concrete_inputs,
-            jax_func(*concrete_inputs),
-            atol=atol,
-            rtol=rtol,
-        )
+    retained_inputs = []
+    try:
+        for concrete_inputs, expected in expected_by_shape:
+            _compare_model_outputs(
+                cml_model,
+                concrete_inputs,
+                expected,
+                atol=atol,
+                rtol=rtol,
+                retained_inputs=retained_inputs,
+            )
+    finally:
+        release_coreml_proxy(cml_model)
+        retained_inputs.clear()
 
     return cml_model

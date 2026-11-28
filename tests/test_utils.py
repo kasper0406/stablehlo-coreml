@@ -1,4 +1,7 @@
+import time
+
 import coremltools as ct
+import jax.numpy as jnp
 import numpy as np
 from coremltools.converters.mil.mil import Builder as mb
 
@@ -7,6 +10,7 @@ from stablehlo_coreml.utils import (
     index_by_slices,
     update_tensor_by_slice,
 )
+from tests.utils import get_model_instruction_types, run_and_compare
 
 
 class TestResolveSliceSpec:
@@ -62,3 +66,12 @@ class TestResolveSliceSpec:
             result = update_tensor_by_slice(buffer, [slice(2, 9, 3), slice(5, 20, 1)], x)
             assert tuple(result.shape) == (10, 20)
             return result
+
+
+def test_run_and_compare_releases_coreml_proxy():
+    """Regression test for coremltools#2829: keeping a returned model alive past
+    Core ML's ~1 s MLE5ExecutionStream linger timeout must not segfault."""
+    cml_model = run_and_compare(jnp.add, (jnp.zeros((2, 3, 4)), jnp.zeros((2, 3, 4))))
+    assert getattr(cml_model, "__proxy__", None) is None
+    assert "add" in get_model_instruction_types(cml_model)
+    time.sleep(1.5)

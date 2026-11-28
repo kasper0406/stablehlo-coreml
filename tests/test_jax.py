@@ -513,16 +513,32 @@ def test_erfc(dtype):
     precision_loss = jnp.finfo(dtype).eps / jnp.finfo(jnp.float32).eps
     tolerances = {"atol": 1e-04 * precision_loss, "rtol": 1e-05 * precision_loss}
 
-    cml_model = run_and_compare_jit_lowering(jax.lax.erfc, inputs, **tolerances)
+    # JAX >= 0.12 defaults `jax_accurate_default_erfc=True` and lowers
+    # `lax.erfc` to a polynomial using `stablehlo.fma` instead of `chlo.erfc`,
+    # so construct a `chlo.erfc` module directly to exercise the composite
+    # handler (still used by older JAX and other StableHLO producers).
+    mlir_dtype = "f32" if dtype == jnp.float32 else "f16"
+    mlir_text = f"""
+    module {{
+      func.func public @main(%arg0: tensor<5x6x{mlir_dtype}>) -> tensor<5x6x{mlir_dtype}> {{
+        %0 = chlo.erfc %arg0 : tensor<5x6x{mlir_dtype}> -> tensor<5x6x{mlir_dtype}>
+        return %0 : tensor<5x6x{mlir_dtype}>
+      }}
+    }}
+    """
+    context = jax_mlir.make_ir_context()
+    hlo_module = ir.Module.parse(mlir_text, context=context)
+    expected = np.asarray(jax.lax.erfc(inputs[0]))
+    cml_model = run_and_compare_hlo_module(hlo_module, inputs, (expected,), **tolerances)
     ops = get_model_instruction_types(cml_model)
     assert ops.count("erf") == 1
     assert ops.count("sub") == 1
     # The subtraction happens in the operand dtype, without an fp32 detour.
     assert "cast" not in ops
 
-    # `jax.export` expands `chlo.erfc` before we get to see the module (unlike
-    # `chlo.erf`, it has no composite representation there), so that path keeps
-    # the polynomial. Only the numerics are checked.
+    # Both `jax.jit(...).lower()` (polynomial with `stablehlo.fma` on JAX >= 0.12)
+    # and `jax.export` expand `erfc` before we see the module, so check numerics.
+    run_and_compare_jit_lowering(jax.lax.erfc, inputs, **tolerances)
     run_and_compare_specific_input(jax.lax.erfc, inputs, **tolerances)
 
 
@@ -1426,3 +1442,16 @@ def test_xor():
     run_and_compare(jnp.logical_xor, (
         jnp.array([False, False, True, True]),
         jnp.array([False, True, False, True])))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float16])
+def test_fma(dtype):
+    a = jnp.linspace(-2.0, 2.0, 12, dtype=dtype).reshape(3, 4)
+    b = jnp.linspace(0.5, 3.0, 12, dtype=dtype).reshape(3, 4)
+    c = jnp.linspace(-1.0, 1.0, 12, dtype=dtype).reshape(3, 4)
+    assert "stablehlo.fma" in jax.jit(jax.lax.fmuladd).lower(a, b, c).as_text()
+
+    precision_loss = jnp.finfo(dtype).eps / jnp.finfo(jnp.float32).eps
+    tolerances = {"atol": 1e-04 * precision_loss, "rtol": 1e-05 * precision_loss}
+    run_and_compare_jit_lowering(jax.lax.fmuladd, (a, b, c), **tolerances)
+    run_and_compare_specific_input(jax.lax.fmuladd, (a, b, c), **tolerances)

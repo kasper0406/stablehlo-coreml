@@ -14,11 +14,14 @@ from coremltools.converters.mil.testing_utils import (
     get_op_types_in_program,
 )
 from flax import nnx
+from jax._src.interpreters import mlir as jax_mlir
+from jax._src.lib.mlir import ir
 
 from tests.passes.helpers import apply_pass, ops_of_type
 from tests.utils import (
     get_model_instruction_types,
     run_and_compare,
+    run_and_compare_hlo_module,
     run_and_compare_jit_lowering,
     run_and_compare_specific_input,
 )
@@ -333,9 +336,29 @@ class TestFuseGeluTanhEndToEnd:
     def test_the_exact_gelu_still_fuses_to_the_exact_mode(self):
         """The two GELU passes must not steal each other's pattern."""
         inputs = (jax.random.normal(jax.random.PRNGKey(0), (4, 16), jnp.float32),)
-        cml_model = run_and_compare_jit_lowering(
-            lambda x: jax.nn.gelu(x, approximate=False), inputs
-        )
+        # JAX >= 0.12 lowers `lax.erfc` to a polynomial by default, so feed the
+        # `chlo.erfc` exact-GELU pattern directly to verify `fuse_gelu_tanh`
+        # leaves it for `fuse_gelu_erfc` (`mode="EXACT"`).
+        mlir_text = """
+        module {
+          func.func public @main(%arg0: tensor<4x16xf32>) -> tensor<4x16xf32> {
+            %cst = stablehlo.constant dense<5.000000e-01> : tensor<f32>
+            %0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4x16xf32>
+            %1 = stablehlo.multiply %0, %arg0 : tensor<4x16xf32>
+            %2 = stablehlo.negate %arg0 : tensor<4x16xf32>
+            %cst_0 = stablehlo.constant dense<0.707106769> : tensor<f32>
+            %3 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f32>) -> tensor<4x16xf32>
+            %4 = stablehlo.multiply %2, %3 : tensor<4x16xf32>
+            %5 = chlo.erfc %4 : tensor<4x16xf32> -> tensor<4x16xf32>
+            %6 = stablehlo.multiply %1, %5 : tensor<4x16xf32>
+            return %6 : tensor<4x16xf32>
+          }
+        }
+        """
+        context = jax_mlir.make_ir_context()
+        hlo_module = ir.Module.parse(mlir_text, context=context)
+        expected = np.asarray(jax.nn.gelu(inputs[0], approximate=False))
+        cml_model = run_and_compare_hlo_module(hlo_module, inputs, (expected,))
         gelu_ops = [
             op
             for func in cml_model._mil_program.functions.values()

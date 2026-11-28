@@ -10,6 +10,8 @@ import numpy as np
 from coremltools.converters.mil.mil.passes.pass_pipeline import PassPipelineManager
 from coremltools.converters.mil.testing_utils import apply_pass_and_basic_check
 
+from tests.utils import release_coreml_proxy
+
 DCE_PASS_NAME = "common::dead_code_elimination"
 
 
@@ -83,5 +85,9 @@ def predict(prog, *, ct_inputs=None, **inputs):
         inputs=ct_inputs,
     )
     names = [feature.name for feature in model.get_spec().description.input]
-    result = model.predict({name: inputs[name] for name in names})
+    model_inputs = {name: inputs[name] for name in names}
+    try:
+        result = model.predict(model_inputs)
+    finally:
+        release_coreml_proxy(model)
     return np.array(next(iter(result.values())))
