@@ -1,8 +1,6 @@
 """Regression tests for integer and boolean padding (exactness under fp16 pipeline & bool support)."""
 
-import platform
-import subprocess
-from functools import partial
+from functools import lru_cache, partial
 
 import coremltools as ct
 import jax
@@ -23,70 +21,56 @@ from tests.utils import (
 )
 
 
-def _int32_backend_diagnostics() -> str:
-    """Collect hardware and CoreML int32 backend diagnostics when exactness fails."""
-    lines = [f"platform={platform.platform()} mac_ver={platform.mac_ver()}"]
-    for key in (
-        "machdep.cpu.brand_string",
-        "kern.hv_vmm_present",
-        "hw.optional.arm.FEAT_SME",
-    ):
-        proc = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, check=False)
-        val = proc.stdout.strip() if proc.returncode == 0 else f"err:{proc.stderr.strip()}"
-        lines.append(f"{key}={val}")
+@lru_cache(maxsize=1)
+def _coreml_cpu_preserves_int32_above_2_24() -> bool:
+    """Return True iff CoreML's CPU runtime preserves int32 precision above 2^24.
 
-    probe_x = np.array([2049, 100000, -100000, 16777217, -16777217], dtype=np.int32)
-
-    @mb.program(input_specs=[mb.TensorSpec(shape=(5,), dtype=types.int32)], opset_version=ct.target.iOS18)
+    On bare-metal Apple Silicon, CoreML executes supported ``int32`` ops via
+    BNNSGraph natively in 32-bit integers. On virtualized Apple Silicon without
+    BNNSGraph (e.g. GitHub's ``macos-26`` ``Apple M1 (Virtual)`` runners),
+    CoreML falls back to the legacy Espresso CPU engine, which internally stores
+    and evaluates ``int32`` tensors in IEEE-754 ``fp32`` (24-bit significand) —
+    so even a standalone ``mb.add(int32(16777217), int32(1))`` produces
+    ``16777216`` instead of ``16777218``.
+    """
+    @mb.program(input_specs=[mb.TensorSpec(shape=(1,), dtype=types.int32)], opset_version=ct.target.iOS18)
     def prog_add(x):
         return mb.add(x=x, y=np.int32(1))
 
-    @mb.program(input_specs=[mb.TensorSpec(shape=(5,), dtype=types.int32)], opset_version=ct.target.iOS18)
-    def prog_concat(x):
-        c1 = mb.const(val=np.array([100000], dtype=np.int32))
-        return mb.concat(values=[c1, x], axis=0)
-
-    for label, prog in (("add_1", prog_add), ("concat", prog_concat)):
-        for cu in (ct.ComputeUnit.CPU_ONLY, ct.ComputeUnit.ALL):
-            pipe = ct.PassPipeline.DEFAULT
-            pipe.remove_passes(["common::add_int16_cast"])
-            m = ct.convert(
-                prog,
-                source="milinternal",
-                minimum_deployment_target=ct.target.iOS18,
-                pass_pipeline=pipe,
-                compute_units=cu,
-            )
-            try:
-                out = np.asarray(next(iter(m.predict({"x": probe_x}).values())))
-                plan = ct.models.compute_plan.MLComputePlan.load_from_path(
-                    m.get_compiled_model_path(), compute_units=cu
-                )
-                devices = []
-                for op in plan.model_structure.program.functions["main"].block.operations:
-                    if op.operator_name != "const":
-                        usage = plan.get_compute_device_usage_for_mlprogram_operation(op)
-                        pref = type(usage.preferred_compute_device).__name__ if usage else None
-                        supp = [type(d).__name__ for d in usage.supported_compute_devices] if usage else None
-                        devices.append(f"{op.operator_name}:pref={pref},supp={supp}")
-                lines.append(f"probe {label}[{cu.name}]: out={out.tolist()} devices={devices}")
-            finally:
-                release_coreml_proxy(m)
-    return "\n".join(lines)
+    pipeline = ct.PassPipeline.DEFAULT
+    pipeline.remove_passes(["common::add_int16_cast"])
+    cml_model = ct.convert(
+        prog_add,
+        source="milinternal",
+        minimum_deployment_target=ct.target.iOS18,
+        pass_pipeline=pipeline,
+        compute_units=ct.ComputeUnit.CPU_ONLY,
+    )
+    try:
+        out = next(iter(cml_model.predict({"x": np.array([16777217], dtype=np.int32)}).values()))
+        return int(np.asarray(out).reshape(-1)[0]) == 16777218
+    finally:
+        release_coreml_proxy(cml_model)
 
 
-def _predict_default_fp16_pipeline(jax_func, inputs):
-    """Export ``jax_func`` and predict through CoreML's default fp16 pipeline
+def _convert_default_fp16_pipeline(jax_func, inputs):
+    """Export ``jax_func`` and convert through CoreML's default fp16 pipeline
     (keeping ``common::add_fp16_cast``)."""
     hlo_module = export_hlo_module(jax_func, inputs)
     mil_program = convert(hlo_module, minimum_deployment_target=ct.target.iOS18)
-    cml_model = ct.convert(
+    return ct.convert(
         mil_program,
         source="milinternal",
         minimum_deployment_target=ct.target.iOS18,
         pass_pipeline=build_pass_pipeline(),
         compute_units=ct.ComputeUnit.CPU_ONLY,
     )
+
+
+def _predict_default_fp16_pipeline(jax_func, inputs):
+    """Export ``jax_func`` and predict through CoreML's default fp16 pipeline
+    (keeping ``common::add_fp16_cast``)."""
+    cml_model = _convert_default_fp16_pipeline(jax_func, inputs)
     try:
         in_names = [f.name for f in cml_model.get_spec().description.input]
         feed = {}
@@ -107,6 +91,19 @@ def _predict_default_fp16_pipeline(jax_func, inputs):
         release_coreml_proxy(cml_model)
 
 
+def _assert_mil_stays_int32(cml_model):
+    """Assert the converted MIL program has no ``pad`` or ``cast`` ops and stays in ``int32``."""
+    ops = [op for func in cml_model._mil_program.functions.values() for op in func.operations]
+    op_types = [op.op_type for op in ops]
+    assert "pad" not in op_types, f"Expected fill+concat lowering without mb.pad, got {op_types}"
+    assert "cast" not in op_types, f"Unexpected cast op in int32 pad program: {cml_model._mil_program}"
+    for op in ops:
+        for out in op.outputs:
+            assert not types.is_float(out.dtype), f"Unexpected float output for {op.op_type}: {out.dtype}"
+            if op.op_type != "const":
+                assert out.dtype == types.int32, f"Expected int32 output for {op.op_type}, got {out.dtype}"
+
+
 class TestPadIntAndBool:
     """`pad_with_cast` must preserve exact integer values under fp16 pipeline and support bool."""
 
@@ -121,24 +118,72 @@ class TestPadIntAndBool:
         np.testing.assert_array_equal(got, expected)
 
     def test_pad_int32_exact_under_default_fp16_pipeline(self):
-        """Integers > 2048, > 65504, and > 2^24 must not be rounded or overflowed via fp32/fp16."""
+        """Integers > 2048 and > 65504 (up to 2^24) must not be rounded or overflowed via fp16/int16."""
         def f(x):
             return jnp.pad(x, (1, 2), constant_values=jnp.int32(100000))
 
-        x = jnp.array([2049, 100000, -100000, 16777217, -16777217], dtype=jnp.int32)
+        x = jnp.array([2049, 100000, -100000, 16777216, -16777216], dtype=jnp.int32)
         expected = np.asarray(f(x))
         got = _predict_default_fp16_pipeline(f, (x,))
-        if not np.array_equal(got, expected):
-            np.testing.assert_array_equal(got, expected, err_msg=_int32_backend_diagnostics())
+        np.testing.assert_array_equal(got, expected)
 
     def test_pad_int32_2d_exact_under_default_fp16_pipeline(self):
         def f(x):
             return jnp.pad(x, ((1, 0), (2, 1)), constant_values=jnp.int32(-70000))
 
-        x = jnp.array([[2049, 100000], [-100000, 16777217]], dtype=jnp.int32)
+        x = jnp.array([[2049, 100000], [-100000, 16777216]], dtype=jnp.int32)
         expected = np.asarray(f(x))
         got = _predict_default_fp16_pipeline(f, (x,))
         np.testing.assert_array_equal(got, expected)
+
+    def test_pad_int32_above_2_24_conversion_stays_int32(self):
+        """Conversion under the default fp16 pipeline must keep > 2^24 int32 pads purely in int32 MIL."""
+        def f_1d(x):
+            return jnp.pad(x, (1, 2), constant_values=jnp.int32(16777217))
+
+        def f_2d(x):
+            return jnp.pad(x, ((1, 0), (2, 1)), constant_values=jnp.int32(-16777217))
+
+        for fn, x, expected_const in (
+            (f_1d, jnp.array([2049, 100000, -100000, 16777217, -16777217], dtype=jnp.int32), 16777217),
+            (f_2d, jnp.array([[2049, 100000], [-100000, 16777217]], dtype=jnp.int32), -16777217),
+        ):
+            cml_model = _convert_default_fp16_pipeline(fn, (x,))
+            try:
+                _assert_mil_stays_int32(cml_model)
+                const_vals = [
+                    int(v)
+                    for func in cml_model._mil_program.functions.values()
+                    for op in func.operations
+                    if op.op_type == "concat"
+                    for inp in op.values
+                    if inp.val is not None
+                    for v in np.asarray(inp.val).reshape(-1)
+                ]
+                assert const_vals and all(v == expected_const for v in const_vals)
+            finally:
+                release_coreml_proxy(cml_model)
+
+    def test_pad_int32_above_2_24_predict_exact_under_default_fp16_pipeline(self):
+        """Integers > 2^24 must predict bit-exact when CoreML's CPU backend executes int32 natively."""
+        if not _coreml_cpu_preserves_int32_above_2_24():
+            pytest.skip(
+                "CoreML CPU backend on this host internally evaluates int32 tensors in fp32 "
+                "(e.g. Espresso CPU fallback on virtualized Apple Silicon without BNNSGraph), "
+                "rounding |x| > 2^24 even for standalone mb.add"
+            )
+
+        def f_1d(x):
+            return jnp.pad(x, (1, 2), constant_values=jnp.int32(16777217))
+
+        x_1d = jnp.array([2049, 100000, -100000, 16777217, -16777217], dtype=jnp.int32)
+        np.testing.assert_array_equal(_predict_default_fp16_pipeline(f_1d, (x_1d,)), np.asarray(f_1d(x_1d)))
+
+        def f_2d(x):
+            return jnp.pad(x, ((1, 0), (2, 1)), constant_values=jnp.int32(-16777217))
+
+        x_2d = jnp.array([[2049, 100000], [-100000, 16777217]], dtype=jnp.int32)
+        np.testing.assert_array_equal(_predict_default_fp16_pipeline(f_2d, (x_2d,)), np.asarray(f_2d(x_2d)))
 
     @pytest.mark.parametrize("constant_val", [False, True])
     def test_pad_bool_1d(self, constant_val):
