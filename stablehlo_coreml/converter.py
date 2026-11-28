@@ -9,7 +9,7 @@ from coremltools.converters.mil.mil import Function, Program, types
 from coremltools.converters.mil.mil.ops.defs._utils import (
     promote_input_dtypes,
 )
-from coremltools.converters.mil.mil.types.symbolic import is_symbolic
+from coremltools.converters.mil.mil.types.symbolic import any_symbolic, is_symbolic
 from jax._src.lib.mlir.dialects import hlo
 from jaxlib.mlir import ir, passmanager
 from jaxlib.mlir.dialects import stablehlo as stablehlo_dialect
@@ -1507,7 +1507,12 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         output_shape = context[op.output_shape.get_name()]
         iota_dim = int(op.iota_dimension)
         output_rank = len(op.result.type.shape)
-        result_dtype = get_mil_type_from_ir(op.result.type.element_type)
+        element_type = op.result.type.element_type
+        if isinstance(element_type, ir.IntegerType) and element_type.width == 64:
+            # No 64-bit integer tensors in MIL; keep emitting int32 as before.
+            result_dtype = types.int32
+        else:
+            result_dtype = get_mil_type_from_ir(element_type)
 
         if output_rank == 1 and iota_dim == 0:
             dim_size = mb.squeeze(x=output_shape)
@@ -1774,17 +1779,6 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
 
             trailing_end_mask = [False] + [True] * (operand.rank - 1)
 
-            # 1. Slice before the update index: operand[:update_index]
-            before = mb.slice_by_index(
-                x=operand,
-                begin=(0,) * operand.rank,
-                end=axis0_indices(update_index),
-                end_mask=trailing_end_mask,
-            )
-
-            # 2. Slice after the update index: operand[update_index+window_size:]
-            # Clamp the start index for 'after' to be at most operand.shape[0]
-            # to avoid out of bounds.
             if is_symbolic(updates.shape[0]):
                 update_window_size = mb.slice_by_size(
                     x=mb.shape(x=updates),
@@ -1801,35 +1795,55 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
                 )
             else:
                 operand_dim0 = np.int32(operand.shape[0])
-            update_end_index = mb.minimum(
-                x=mb.add(x=update_index, y=update_window_size),
-                y=operand_dim0
+
+            # Out-of-bounds windows are skipped (StableHLO/XLA scatter semantics). Slice with
+            # a start clamped into [0, dim0 - window] so `before ++ window ++ after` always has
+            # the operand's shape (an unclamped OOB index would grow or shrink axis 0), and
+            # select the original operand when the window does not fit.
+            max_start = mb.maximum(x=mb.sub(x=operand_dim0, y=update_window_size), y=np.int32(0))
+            start_index = mb.minimum(x=mb.maximum(x=update_index, y=np.int32(0)), y=max_start)
+            end_index = mb.add(x=start_index, y=update_window_size)
+            window_fits = mb.squeeze(
+                x=mb.less_equal(x=mb.add(x=update_index, y=update_window_size), y=operand_dim0),
+                axes=[0],
             )
+            is_valid_index = mb.logical_and(x=reduction, y=window_fits)
+
+            # 1. operand[:start]
+            before = mb.slice_by_index(
+                x=operand,
+                begin=(0,) * operand.rank,
+                end=axis0_indices(start_index),
+                end_mask=trailing_end_mask,
+            )
+            # 2. operand[start + window_size:]
             after = mb.slice_by_index(
                 x=operand,
-                begin=axis0_indices(update_end_index),
+                begin=axis0_indices(end_index),
                 end=(0,) * operand.rank,
                 end_mask=[True] * operand.rank,
             )
-
-            # 3. The update value itself: operand[update_index:update_index+window_size]
+            # 3. operand[start:start + window_size], combined with the update
             current_value_slice = mb.slice_by_index(
                 x=operand,
-                begin=axis0_indices(update_index),
-                end=axis0_indices(update_end_index),
+                begin=axis0_indices(start_index),
+                end=axis0_indices(end_index),
                 end_mask=trailing_end_mask,
             )
-
-            # Apply the update computation (add, mul, etc.)
             new_value_slice = mil_binary_op(x=current_value_slice, y=updates)
 
-            # 4. Concatenate parts to form the result
-            # [before, new_value, after]
-            # We only do this if the index is valid (reduction condition)
-            # 'reduction' here is actually a boolean scalar indicating if the index is valid
-            is_valid_index = reduction
-
-            result_if_valid = mb.concat(values=(before, new_value_slice, after), axis=0)
+            # 4. [before, new_value, after], pinned back to the operand's shape for shape inference
+            if not is_symbolic(operand.shape[0]) and not is_symbolic(updates.shape[0]) \
+                    and int(operand.shape[0]) == int(updates.shape[0]):
+                # The window covers all of axis 0 (MIL would infer each runtime slice at full size).
+                result_if_valid = mil_binary_op(x=operand, y=updates)
+            else:
+                result_if_valid = mb.concat(values=(before, new_value_slice, after), axis=0)
+                if any_symbolic(operand.shape):
+                    operand_shape = mb.shape(x=operand)
+                else:
+                    operand_shape = np.array(operand.shape, dtype=np.int32)
+                result_if_valid = mb.reshape(x=result_if_valid, shape=operand_shape)
             result = mb.select(
                 cond=is_valid_index,
                 a=result_if_valid,

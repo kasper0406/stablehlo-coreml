@@ -18,7 +18,7 @@ from jax._src.lib.mlir import ir
 
 from stablehlo_coreml.converter import convert
 from stablehlo_coreml.translation_context import DYNAMIC_DIM_SENTINEL, TranslationContext
-from tests.utils import get_model_instruction_types, run_and_compare_symbolic
+from tests.utils import get_model_instruction_types, run_and_compare_specific_input, run_and_compare_symbolic
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -623,6 +623,41 @@ def test_symbolic_scatter_single_index():
         ),
     ]
     run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_scatter_single_index_out_of_bounds():
+    """Out-of-bounds single-index scatter must be dropped without changing the operand's shape."""
+    def f(x, idx, update):
+        return x.at[idx].add(update)
+
+    (n,) = _sym("n")
+    specs = [
+        jax.ShapeDtypeStruct((n, 8), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.int32),
+        jax.ShapeDtypeStruct((8,), jnp.float32),
+    ]
+    rng = np.random.default_rng(16)
+    test_shapes = [
+        (
+            rng.standard_normal((k, 8)).astype(np.float32),
+            np.array(i, dtype=np.int32),
+            rng.standard_normal((8,)).astype(np.float32),
+        )
+        for k, i in [(1, 0), (1, 1), (3, 7), (8, 8), (8, -9), (8, 7)]
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_static_scatter_single_index_on_single_row_operand():
+    """Single-index scatter into a static (1, D) operand (window spans all of axis 0)."""
+    def f(x, idx, update):
+        return x.at[idx].set(update)
+
+    rng = np.random.default_rng(17)
+    x = rng.standard_normal((1, 8)).astype(np.float32)
+    update = rng.standard_normal((8,)).astype(np.float32)
+    for i in (0, 1):
+        run_and_compare_specific_input(f, (x, np.array(i, dtype=np.int32), update))
 
 
 def test_symbolic_conv_transpose():
