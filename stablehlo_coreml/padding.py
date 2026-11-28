@@ -23,31 +23,96 @@ def _pad_constant_via_concat(x, pad, constant_val):
     work_np_dtype = types.nptype_from_builtin(work_dtype)
 
     result = mb.cast(x=x, dtype="int32") if needs_int32_cast else x
-    if constant_val is None:
-        fill_val = work_np_dtype(0)
-    else:
-        fill_val = mb.cast(x=constant_val, dtype="int32") if needs_int32_cast else constant_val
-        if hasattr(fill_val, "shape") and len(fill_val.shape) > 0:
-            fill_val = mb.squeeze(x=fill_val)
-
     pad_arr = np.asarray(pad, dtype=np.int32).reshape(-1)
     rank = len(result.shape)
 
-    def _make_slab(slab_shape):
-        const_scalar = getattr(fill_val, "val", None)
-        if const_scalar is not None:
-            return mb.fill(shape=slab_shape, value=work_np_dtype(np.asarray(const_scalar).reshape(-1)[0]))
-        if isinstance(fill_val, (np.generic, int, bool)):
-            return mb.fill(shape=slab_shape, value=work_np_dtype(fill_val))
-        # Runtime `constant_val`: `mb.fill` requires a compile-time scalar.
-        # Use `tile` for static slab shapes (1 op, and avoids `add_int16_cast`
-        # narrowing `int32` arithmetic under CoreML's default pipeline); fall
-        # back to `fill(0) + val` when `slab_shape` is dynamic.
-        if isinstance(slab_shape, np.ndarray):
-            reshaped = mb.reshape(x=fill_val, shape=[1] * rank)
-            return mb.tile(x=reshaped, reps=slab_shape)
-        zeros = mb.fill(shape=slab_shape, value=work_np_dtype(0))
-        return mb.logical_or(x=fill_val, y=zeros) if is_bool else mb.add(x=fill_val, y=zeros)
+    # Extract a compile-time constant scalar when available. For a runtime
+    # `constant_val`, avoid `mb.squeeze` because coremltools' `add_int16_cast`
+    # narrows `squeeze` on `int32` to `int16` (overflowing values > 32767);
+    # reshape directly to `[1] * rank` instead.
+    const_val = None
+    runtime_val = None
+    if constant_val is None:
+        const_val = work_np_dtype(0)
+    else:
+        fill_val = mb.cast(x=constant_val, dtype="int32") if needs_int32_cast else constant_val
+        raw_const = getattr(fill_val, "val", None)
+        if raw_const is not None:
+            const_val = work_np_dtype(np.asarray(raw_const).reshape(-1)[0])
+        elif isinstance(fill_val, (np.generic, int, bool)):
+            const_val = work_np_dtype(fill_val)
+        else:
+            runtime_val = mb.reshape(x=fill_val, shape=[1] * rank) if rank > 0 else fill_val
+
+    def _make_static_slab(dims):
+        shape_arr = np.array(dims, dtype=np.int32)
+        if const_val is not None:
+            return mb.fill(shape=shape_arr, value=const_val)
+        return mb.tile(x=runtime_val, reps=shape_arr)
+
+    def _make_dynamic_fill_slab(axis, pad_size, cur_shape, shape_var):
+        """Fallback slab using dynamic ``mb.fill`` when ``cur_shape[axis] == 0``."""
+        parts = []
+        if axis > 0:
+            parts.append(
+                mb.slice_by_size(
+                    x=shape_var,
+                    begin=np.array([0], dtype=np.int32),
+                    size=np.array([axis], dtype=np.int32),
+                )
+            )
+        parts.append(np.array([pad_size], dtype=np.int32))
+        if axis + 1 < rank:
+            parts.append(
+                mb.slice_by_size(
+                    x=shape_var,
+                    begin=np.array([axis + 1], dtype=np.int32),
+                    size=np.array([rank - axis - 1], dtype=np.int32),
+                )
+            )
+        slab_shape = parts[0] if len(parts) == 1 else mb.concat(values=parts, axis=0)
+        if const_val is not None:
+            slab = mb.fill(shape=slab_shape, value=const_val)
+        else:
+            zeros = mb.fill(shape=slab_shape, value=work_np_dtype(0))
+            slab = mb.logical_or(x=runtime_val, y=zeros) if is_bool else mb.add(x=runtime_val, y=zeros)
+        other_sym_count = sum(1 for j, d in enumerate(cur_shape) if j != axis and is_symbolic(d))
+        if other_sym_count == 1:
+            reshape_target = [
+                pad_size if j == axis else (-1 if is_symbolic(d) else int(d))
+                for j, d in enumerate(cur_shape)
+            ]
+            slab = mb.reshape(x=slab, shape=reshape_target)
+        return slab
+
+    def _make_unit_slab_from_tensor(tensor, axis):
+        """Derive a width-1 slab along ``axis`` directly from ``tensor``.
+
+        Avoids ``mb.shape`` + dynamic ``mb.fill(shape=...)``, whose data-dependent
+        output shape fails E5RT execution planning on macOS runners when
+        concatenated with a statically range-bounded tensor. Slicing a single
+        element along ``axis`` keeps every symbolic dimension tied to ``tensor``'s
+        RangeDim bounds.
+        """
+        begin = np.zeros(rank, dtype=np.int32)
+        end = np.array([1 if j == axis else 0 for j in range(rank)], dtype=np.int32)
+        end_mask = np.array([j != axis for j in range(rank)], dtype=bool)
+        unit_slice = mb.slice_by_index(x=tensor, begin=begin, end=end, end_mask=end_mask)
+        if is_bool:
+            if const_val is not None:
+                if bool(const_val):
+                    return mb.logical_or(x=unit_slice, y=np.bool_(True))
+                return mb.logical_and(x=unit_slice, y=np.bool_(False))
+            return mb.logical_or(
+                x=mb.logical_and(x=unit_slice, y=np.bool_(False)),
+                y=runtime_val,
+            )
+        zeros = mb.mul(x=unit_slice, y=np.int32(0))
+        if const_val is not None:
+            if int(const_val) == 0:
+                return zeros
+            return mb.add(x=zeros, y=const_val)
+        return mb.add(x=zeros, y=runtime_val)
 
     for axis in range(rank):
         pad_low = int(pad_arr[2 * axis])
@@ -56,55 +121,33 @@ def _pad_constant_via_concat(x, pad, constant_val):
             continue
 
         cur_shape = result.shape
-        other_sym_count = sum(1 for j, d in enumerate(cur_shape) if j != axis and is_symbolic(d))
-        shape_var = mb.shape(x=result) if other_sym_count > 0 else None
+        has_other_sym = any(is_symbolic(d) for j, d in enumerate(cur_shape) if j != axis)
 
-        def _make_axis_slab(
-            pad_size,
-            _axis=axis,
-            _cur_shape=cur_shape,
-            _other_sym_count=other_sym_count,
-            _shape_var=shape_var,
-        ):
-            if _other_sym_count == 0:
+        if not has_other_sym:
+            def _make_slab(pad_size, _axis=axis, _cur_shape=cur_shape):
                 dims = [int(d) if j != _axis else pad_size for j, d in enumerate(_cur_shape)]
-                return _make_slab(np.array(dims, dtype=np.int32))
-            parts = []
-            if _axis > 0:
-                parts.append(
-                    mb.slice_by_size(
-                        x=_shape_var,
-                        begin=np.array([0], dtype=np.int32),
-                        size=np.array([_axis], dtype=np.int32),
-                    )
-                )
-            parts.append(np.array([pad_size], dtype=np.int32))
-            if _axis + 1 < rank:
-                parts.append(
-                    mb.slice_by_size(
-                        x=_shape_var,
-                        begin=np.array([_axis + 1], dtype=np.int32),
-                        size=np.array([rank - _axis - 1], dtype=np.int32),
-                    )
-                )
-            slab_shape = parts[0] if len(parts) == 1 else mb.concat(values=parts, axis=0)
-            slab = _make_slab(slab_shape)
-            if _other_sym_count == 1:
-                # Preserve static dimensions in MIL shape inference (mb.fill with a dynamic
-                # shape tensor marks every output dimension symbolic).
-                reshape_target = [
-                    pad_size if j == _axis else (-1 if is_symbolic(d) else int(d))
-                    for j, d in enumerate(_cur_shape)
-                ]
-                slab = mb.reshape(x=slab, shape=reshape_target)
-            return slab
+                return _make_static_slab(dims)
+        elif is_symbolic(cur_shape[axis]) or int(cur_shape[axis]) > 0:
+            unit_slab = _make_unit_slab_from_tensor(result, axis)
+            slab_cache = {1: unit_slab}
+
+            def _make_slab(pad_size, _axis=axis, _unit=unit_slab, _cache=slab_cache):
+                if pad_size not in _cache:
+                    reps = np.array([pad_size if j == _axis else 1 for j in range(rank)], dtype=np.int32)
+                    _cache[pad_size] = mb.tile(x=_unit, reps=reps)
+                return _cache[pad_size]
+        else:
+            shape_var = mb.shape(x=result)
+
+            def _make_slab(pad_size, _axis=axis, _cur_shape=cur_shape, _shape_var=shape_var):
+                return _make_dynamic_fill_slab(_axis, pad_size, _cur_shape, _shape_var)
 
         pieces = []
         if pad_low > 0:
-            pieces.append(_make_axis_slab(pad_low))
+            pieces.append(_make_slab(pad_low))
         pieces.append(result)
         if pad_high > 0:
-            pieces.append(_make_axis_slab(pad_high))
+            pieces.append(_make_slab(pad_high))
         result = mb.concat(values=pieces, axis=axis)
 
     if needs_int32_cast:
