@@ -1729,10 +1729,20 @@ class TestFuseAttentionToSdpaFp16Pipeline:
         sdpa = next(op for op in main_ops if op.op_type == "scaled_dot_product_attention")
         assert sdpa.query.dtype == types.fp16
         assert sdpa.attn_mask.dtype == types.fp16
-        # Ensure the mask-scaling op itself was lowered to fp16 (no fp32 fallback).
-        mask_op = sdpa.attn_mask.op
-        if mask_op is not None and mask_op.op_type in ("mul", "select"):
-            assert mask_op.outputs[0].dtype == types.fp16
+        # No op building the mask may stay in fp32: `add_fp16_cast` keeps an op
+        # in fp32 when a constant overflows fp16 (a -1e9 fill), and fp32 ops are
+        # not ANE-eligible, so the mask chain would split off the ANE segment.
+        stack, seen = [sdpa.attn_mask], set()
+        while stack:
+            op = stack.pop().op
+            if op is None or id(op) in seen:
+                continue
+            seen.add(id(op))
+            for out in op.outputs:
+                if types.is_float(out.dtype):
+                    assert out.dtype == types.fp16, f"{op.op_type} `{op.name}` in the mask chain is {out.dtype}"
+            for var in op.inputs.values():
+                stack.extend(var if isinstance(var, (list, tuple)) else [var])
 
     @pytest.mark.parametrize("fill", [-1e9, float(np.finfo(np.float32).min)])
     def test_jnp_where_large_finite_fill_fp16_pipeline(self, fill):
