@@ -14,6 +14,7 @@ from tests.utils import (
     export_hlo_module,
     model_for_function,
     model_io_names,
+    release_coreml_proxy,
     run_and_compare_stateful,
 )
 
@@ -240,31 +241,35 @@ def test_function_scoped_states_export_as_multifunction():
 
     # Both functions must actually load and run with their own state
     update_model = model_for_function(cml_model, "update")
-    update_inputs, update_outputs, update_states = model_io_names(update_model)
-    assert (update_inputs, update_states) == (["arg1"], ["cache"])
-    update_state = update_model.make_state()
-    update_state.write_state(name="cache", value=np.array([1.0, 2.0], dtype=np.float32))
-    update_out = update_model.predict(
-        {"arg1": np.array([3.0, 4.0], dtype=np.float32)}, state=update_state
-    )
-    np.testing.assert_allclose(update_out[update_outputs[0]], [4.0, 6.0], atol=1e-3)
-    np.testing.assert_allclose(
-        np.asarray(update_state.read_state(name="cache")), [4.0, 6.0], atol=1e-3
-    )
+    update_feed = {"arg1": np.array([3.0, 4.0], dtype=np.float32)}
+    try:
+        update_inputs, update_outputs, update_states = model_io_names(update_model)
+        assert (update_inputs, update_states) == (["arg1"], ["cache"])
+        update_state = update_model.make_state()
+        update_state.write_state(name="cache", value=np.array([1.0, 2.0], dtype=np.float32))
+        update_out = update_model.predict(update_feed, state=update_state)
+        np.testing.assert_allclose(update_out[update_outputs[0]], [4.0, 6.0], atol=1e-3)
+        np.testing.assert_allclose(
+            np.asarray(update_state.read_state(name="cache")), [4.0, 6.0], atol=1e-3
+        )
+    finally:
+        release_coreml_proxy(update_model)
 
     inspect_model = model_for_function(cml_model, "inspect")
-    inspect_inputs, inspect_outputs, inspect_states = model_io_names(inspect_model)
-    assert (inspect_inputs, inspect_states) == (["arg0"], ["cache"])
-    inspect_state = inspect_model.make_state()
-    inspect_state.write_state(name="cache", value=np.array([1.0, 2.0], dtype=np.float32))
-    inspect_out = inspect_model.predict(
-        {"arg0": np.array([3.0, 4.0], dtype=np.float32)}, state=inspect_state
-    )
-    np.testing.assert_allclose(inspect_out[inspect_outputs[0]], [4.0, 6.0], atol=1e-3)
-    # The read-only state is unchanged
-    np.testing.assert_allclose(
-        np.asarray(inspect_state.read_state(name="cache")), [1.0, 2.0], atol=1e-3
-    )
+    inspect_feed = {"arg0": np.array([3.0, 4.0], dtype=np.float32)}
+    try:
+        inspect_inputs, inspect_outputs, inspect_states = model_io_names(inspect_model)
+        assert (inspect_inputs, inspect_states) == (["arg0"], ["cache"])
+        inspect_state = inspect_model.make_state()
+        inspect_state.write_state(name="cache", value=np.array([1.0, 2.0], dtype=np.float32))
+        inspect_out = inspect_model.predict(inspect_feed, state=inspect_state)
+        np.testing.assert_allclose(inspect_out[inspect_outputs[0]], [4.0, 6.0], atol=1e-3)
+        # The read-only state is unchanged
+        np.testing.assert_allclose(
+            np.asarray(inspect_state.read_state(name="cache")), [1.0, 2.0], atol=1e-3
+        )
+    finally:
+        release_coreml_proxy(inspect_model)
 
 
 def test_flat_state_mapping_rejected_for_multiple_functions():
@@ -468,11 +473,15 @@ def test_pytree_state_name_is_sanitized():
     assert state_names == ["params__w__"]
 
     cml_state = cml_model.make_state()
-    cml_state.write_state(name="params__w__", value=np.array([1.0, 2.0], dtype=np.float32))
-    cml_model.predict({"x": np.array([3.0, 4.0], dtype=np.float32)}, state=cml_state)
-    np.testing.assert_allclose(
-        np.asarray(cml_state.read_state(name="params__w__")), [4.0, 6.0], atol=1e-3
-    )
+    feed = {"x": np.array([3.0, 4.0], dtype=np.float32)}
+    try:
+        cml_state.write_state(name="params__w__", value=np.array([1.0, 2.0], dtype=np.float32))
+        cml_model.predict(feed, state=cml_state)
+        np.testing.assert_allclose(
+            np.asarray(cml_state.read_state(name="params__w__")), [4.0, 6.0], atol=1e-3
+        )
+    finally:
+        release_coreml_proxy(cml_model)
 
 
 def test_single_non_main_function_is_exported_as_multifunction():
@@ -504,10 +513,14 @@ def test_single_non_main_function_is_exported_as_multifunction():
     )
     input_names, output_names, _ = model_io_names(cml_model)
     assert input_names == ["arg0", "arg1"]
-    outputs = cml_model.predict({
+    feed = {
         "arg0": np.array([1.0, 2.0], dtype=np.float32),
         "arg1": np.array([3.0, 4.0], dtype=np.float32),
-    })
+    }
+    try:
+        outputs = cml_model.predict(feed)
+    finally:
+        release_coreml_proxy(cml_model)
     np.testing.assert_allclose(outputs[output_names[0]], [4.0, 6.0], atol=1e-3)
 
 
@@ -544,11 +557,13 @@ def test_single_non_main_function_with_state_keeps_its_name():
     assert state_names == ["cache"]
 
     cml_state = cml_model.make_state()
-    cml_state.write_state(name="cache", value=np.array([1.0, 2.0], dtype=np.float32))
-    outputs = cml_model.predict(
-        {"arg1": np.array([3.0, 4.0], dtype=np.float32)}, state=cml_state
-    )
-    np.testing.assert_allclose(outputs[output_names[0]], [4.0, 6.0], atol=1e-3)
-    np.testing.assert_allclose(
-        np.asarray(cml_state.read_state(name="cache")), [4.0, 6.0], atol=1e-3
-    )
+    feed = {"arg1": np.array([3.0, 4.0], dtype=np.float32)}
+    try:
+        cml_state.write_state(name="cache", value=np.array([1.0, 2.0], dtype=np.float32))
+        outputs = cml_model.predict(feed, state=cml_state)
+        np.testing.assert_allclose(outputs[output_names[0]], [4.0, 6.0], atol=1e-3)
+        np.testing.assert_allclose(
+            np.asarray(cml_state.read_state(name="cache")), [4.0, 6.0], atol=1e-3
+        )
+    finally:
+        release_coreml_proxy(cml_model)
