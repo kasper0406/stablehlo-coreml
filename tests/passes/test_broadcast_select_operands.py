@@ -338,7 +338,7 @@ class TestBroadcastSelectOperandsEndToEnd:
 
         ops = get_model_instruction_types(cml_model)
         assert "select" in ops
-        assert "fill" in ops or "fill_like" in ops
+        assert "fill_like" in ops
 
         selects = ops_of_type(cml_model._mil_program, "select", recurse=True)
         assert len(selects) == 1
