@@ -1856,11 +1856,15 @@ class TestFuseAttentionToSdpaFp16Pipeline:
         )
         self._assert_fused_fp16(cml_model)
 
+    @pytest.mark.parametrize("scale", [None, 0.3])
     @pytest.mark.parametrize("fp16", [False, True])
-    def test_jax_dot_product_attention_fully_masked_padding_rows(self, fp16):
-        """Padding mask `(B, 1, L, S)` with both partial and fully masked query rows."""
+    def test_jax_dot_product_attention_fully_masked_padding_rows(self, fp16, scale):
+        """Padding mask `(B, 1, L, S)` with both partial and fully masked query rows.
+
+        A non-default `scale` exercises folding the query scale into the row gate.
+        """
         def attention(q, k, v, mask):
-            return jax.nn.dot_product_attention(q, k, v, mask=mask, implementation="xla")
+            return jax.nn.dot_product_attention(q, k, v, mask=mask, scale=scale, implementation="xla")
 
         q = jax.random.normal(jax.random.PRNGKey(0), (2, 5, 3, 4), jnp.float32)
         k = jax.random.normal(jax.random.PRNGKey(1), (2, 7, 3, 4), jnp.float32)
