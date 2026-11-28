@@ -319,12 +319,24 @@ class fuse_rmsnorm(RewritePass):
         d = int(x32.shape[-1])
         np_dtype = types.nptype_from_builtin(x32.dtype)
 
-        normalized = mb.l2_norm(
-            x=x32, epsilon=np_dtype(d * eps), before_op=tail_op, name=tail_op.name + "_l2"
-        )
+        scaled_eps = d * eps
         # The `sqrt(d)` the identity above pulls out, folded into the scale.
         factor = math.sqrt(d) if scale is None else np.sqrt(d) * scale.astype(np.float64)
-        rescaled = mb.mul(x=normalized, y=np_dtype(factor), before_op=tail_op, name=tail_op.name)
+        with np.errstate(over="ignore"):
+            eps_val = np_dtype(scaled_eps)
+            factor_val = np_dtype(factor)
+
+        # Decline fusion if folding `d` into `eps` or `sqrt(d)` into `scale`
+        # overflows `x32`'s dtype (e.g. fp16 > 65504).
+        if (np.isfinite(scaled_eps) and not np.isfinite(eps_val)) or not bool(
+            np.all(np.isfinite(factor_val) | ~np.isfinite(factor))
+        ):
+            return False
+
+        normalized = mb.l2_norm(
+            x=x32, epsilon=eps_val, before_op=tail_op, name=tail_op.name + "_l2"
+        )
+        rescaled = mb.mul(x=normalized, y=factor_val, before_op=tail_op, name=tail_op.name)
 
         block.replace_uses_of_var_after_op(
             anchor_op=tail_op,
