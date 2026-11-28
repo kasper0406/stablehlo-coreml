@@ -43,6 +43,7 @@ from jaxlib.mlir.dialects.stablehlo import (
     Expm1Op,
     ExpOp,
     FloorOp,
+    FmaOp,
     GatherOp,
     GetDimensionSizeOp,
     IotaOp,
@@ -407,6 +408,13 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
     @register_stablehlo_op
     def op_mul(self, context: TranslationContext, op: MulOp):
         self.__simple_binary_op(context, mb.mul, op)
+
+    @register_stablehlo_op
+    def op_fma(self, context: TranslationContext, op: FmaOp):
+        a = context[op.a.get_name()]
+        b = context[op.b.get_name()]
+        c = context[op.c.get_name()]
+        context.add_result(op.result, mb.add(x=mb.mul(x=a, y=b), y=c))
 
     @register_stablehlo_op
     def op_div(self, context: TranslationContext, op: DivOp):

@@ -1426,3 +1426,16 @@ def test_xor():
     run_and_compare(jnp.logical_xor, (
         jnp.array([False, False, True, True]),
         jnp.array([False, True, False, True])))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float16])
+def test_fma(dtype):
+    a = jnp.linspace(-2.0, 2.0, 12, dtype=dtype).reshape(3, 4)
+    b = jnp.linspace(0.5, 3.0, 12, dtype=dtype).reshape(3, 4)
+    c = jnp.linspace(-1.0, 1.0, 12, dtype=dtype).reshape(3, 4)
+    assert "stablehlo.fma" in jax.jit(jax.lax.fmuladd).lower(a, b, c).as_text()
+
+    precision_loss = jnp.finfo(dtype).eps / jnp.finfo(jnp.float32).eps
+    tolerances = {"atol": 1e-04 * precision_loss, "rtol": 1e-05 * precision_loss}
+    run_and_compare_jit_lowering(jax.lax.fmuladd, (a, b, c), **tolerances)
+    run_and_compare_specific_input(jax.lax.fmuladd, (a, b, c), **tolerances)
