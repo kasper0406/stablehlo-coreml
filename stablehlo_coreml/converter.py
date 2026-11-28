@@ -996,11 +996,14 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         if var.op is not None and var.op.op_type == "slice_by_index":
             src = var.op.x
             begin = var.op.begin.val
+            begin_mask = var.op.begin_mask.val if var.op.begin_mask is not None else None
             if (
                 src.op is not None
                 and src.op.op_type == "shape"
                 and begin is not None
                 and len(begin) == 1
+                and int(begin[0]) >= 0
+                and (begin_mask is None or not begin_mask[0])
             ):
                 return (src.op.x, int(begin[0]))
         return None
@@ -1190,12 +1193,15 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         uses = list(op.result.uses)
         if not uses:
             return False
+        result_rank = ir.ShapedType(op.result.type).rank
         for use in uses:
             user = use.owner
             if not isinstance(user, auto_broadcast_ops):
                 return False
+            # A rank-0 `SelectOp` predicate does not carry the full shape.
             has_full_shape_peer = any(
                 operand != op.result
+                and ir.ShapedType(operand.type).rank == result_rank
                 and not (
                     isinstance(operand, ir.OpResult)
                     and isinstance(operand.owner, (DynamicBroadcastInDimOp, BroadcastInDimOp))
@@ -2102,7 +2108,8 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
                 not is_symbolic(updates.shape[0])
                 and int(updates.shape[0]) == 1
                 and all(
-                    (is_symbolic(u) == is_symbolic(o)) and (is_symbolic(u) or int(u) == int(o))
+                    (u == o) if (is_symbolic(u) and is_symbolic(o))
+                    else (not is_symbolic(u) and not is_symbolic(o) and int(u) == int(o))
                     for u, o in zip(updates.shape[1:], operand.shape[1:])
                 )
             )

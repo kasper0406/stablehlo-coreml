@@ -723,6 +723,46 @@ def test_symbolic_dynamic_broadcast_bool_concat():
     run_and_compare_symbolic(f, specs, test_shapes)
 
 
+def test_symbolic_dynamic_broadcast_scalar_pred_select():
+    """A rank-0 select predicate must not let both broadcast operands skip materialization."""
+    def f(x, y):
+        return jax.lax.select(y[0, 0] > 0, jnp.broadcast_to(y, x.shape), jnp.broadcast_to(-y, x.shape))
+
+    (n,) = _sym("n")
+    specs = [
+        jax.ShapeDtypeStruct((n, 4), jnp.float32),
+        jax.ShapeDtypeStruct((1, 4), jnp.float32),
+    ]
+    rng = np.random.default_rng(18)
+    test_shapes = [
+        (rng.standard_normal((k, 4)).astype(np.float32), np.array([[s, 1.0, 2.0, 3.0]], dtype=np.float32))
+        for k, s in [(1, 1.0), (5, 1.0), (3, -1.0)]
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_scatter_single_index_partial_symbolic_window():
+    """Single-index scatter whose symbolic trailing window is narrower than the operand."""
+    def f(x, idx, update):
+        dn = jax.lax.ScatterDimensionNumbers(
+            update_window_dims=(0, 1), inserted_window_dims=(), scatter_dims_to_operand_dims=(0,)
+        )
+        return jax.lax.scatter(x, idx[None], update, dn, mode=jax.lax.GatherScatterMode.FILL_OR_DROP)
+
+    (n, m, k) = export.symbolic_shape("n, m, k", constraints=["m >= k"])
+    specs = [
+        jax.ShapeDtypeStruct((n, m), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.int32),
+        jax.ShapeDtypeStruct((1, k), jnp.float32),
+    ]
+    rng = np.random.default_rng(19)
+    test_shapes = [
+        (rng.standard_normal((4, 6)).astype(np.float32), np.array(i, np.int32), rng.standard_normal((1, w)).astype(np.float32))
+        for i, w in [(1, 6), (2, 3)]
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float16])
 def test_symbolic_dynamic_iota_dtype(dtype):
     """DynamicIotaOp must honour non-int32 element dtypes (f32 / f16)."""
