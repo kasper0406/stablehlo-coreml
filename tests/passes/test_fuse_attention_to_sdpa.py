@@ -19,10 +19,7 @@ from stablehlo_coreml.passes.fuse_attention_to_sdpa import (
 )
 from tests.passes.helpers import apply_pass, count_ops, predict
 from tests.utils import (
-    _convert_hlo_module,
-    export_hlo_module,
     get_model_instruction_types,
-    model_io_names,
     run_and_compare,
     run_and_compare_specific_input,
 )
@@ -299,6 +296,60 @@ class TestFuseAttentionToSdpa:
         assert mul_op.y.dtype == qkv_dtype
         assert np.isfinite(mul_op.y.val)
         np.testing.assert_allclose(float(mul_op.y.val), _FP16_SAFE_MASK_FILL, rtol=1e-5)
+
+    def test_constant_mask_without_empty_rows_skips_row_gate(self):
+        """A static causal mask has no all-False rows, so no row gate is emitted."""
+        causal = np.tril(np.ones((1, 1, L, L), dtype=bool))
+
+        @mb.program(
+            input_specs=[
+                mb.TensorSpec(shape=(B, H, L, E)),
+                mb.TensorSpec(shape=(B, H, L, E)),
+                mb.TensorSpec(shape=(B, H, L, E)),
+            ],
+            opset_version=ct.target.iOS18,
+        )
+        def prog(q, k, v):
+            scores = mb.matmul(x=q, y=k, transpose_y=True)
+            scaled = mb.mul(x=scores, y=np.float32(1.0 / math.sqrt(E)))
+            masked = mb.select(cond=causal, a=scaled, b=FINITE_FILL)
+            weights = mb.softmax(x=masked, axis=-1)
+            return mb.matmul(x=weights, y=v, transpose_y=False)
+
+        _apply(prog)
+        ops = get_op_types_in_program(prog)
+        assert ops.count("scaled_dot_product_attention") == 1
+        assert "reduce_max" not in ops
+        sdpa = _ops(prog)[-1]
+        assert sdpa.query is prog.functions["main"].inputs["q"]
+
+    def test_fully_masked_row_matches_uniform_mean_even_with_large_scores(self):
+        """Row-gating Q and attn_mask gives exact mean(V) even when |scores| > ulp(-1e9)."""
+        @mb.program(
+            input_specs=[*_qkv_specs(), mb.TensorSpec(shape=(B, 1, L, S), dtype=types.bool)],
+            opset_version=ct.target.iOS18,
+        )
+        def prog(q, k, v, mask):
+            scores = mb.matmul(x=q, y=k, transpose_y=True)
+            scaled = mb.mul(x=scores, y=np.float32(1.0 / math.sqrt(E)))
+            masked = mb.select(cond=mask, a=scaled, b=FINITE_FILL)
+            weights = mb.softmax(x=masked, axis=-1)
+            return mb.matmul(x=weights, y=v, transpose_y=False)
+
+        _apply(prog)
+        assert _sdpa_ops(prog) == 1
+
+        rng = np.random.RandomState(0)
+        q = (rng.randn(B, H, L, E) * 10.0).astype(np.float32)
+        k = (rng.randn(B, H, S, E) * 10.0).astype(np.float32)
+        v = rng.randn(B, H, S, E).astype(np.float32)
+        mask = np.zeros((B, 1, L, S), dtype=bool)
+        mask[0, 0, :3, :4] = True  # rows 3..4 fully masked
+        mask[1, 0, :4, :5] = True  # row 4 fully masked
+
+        expected = _reference_attention(q / math.sqrt(E), k, v, mask=mask, fill=float(FINITE_FILL))
+        got = predict(prog, q=q, k=k, v=v, mask=mask.astype(np.float32))
+        np.testing.assert_allclose(got, expected, atol=1e-4, rtol=1e-4)
 
     def test_not_fused_when_the_mask_broadcasts_the_scores_up(self):
         @mb.program(
@@ -691,11 +742,13 @@ class TestAdditiveBiasAndSelectMask:
         )
 
     def test_bias_and_finite_fill_keep_the_finite_fill(self):
-        """A finite fill stays finite and fp16-safe; do not turn it to -inf."""
+        """A finite fill stays finite and fp16-safe, with row-gating for fully masked rows."""
         prog = self._prog(fill=TORCH_MIN_FILL)
         _apply(prog)
 
-        assert get_op_types_in_program(prog) == ["select", "scaled_dot_product_attention"]
+        assert get_op_types_in_program(prog) == [
+            "select", "cast", "reduce_max", "mul", "mul", "scaled_dot_product_attention"
+        ]
         select = next(op for op in _ops(prog) if op.op_type == "select")
         assert np.isfinite(select.b.val)
         np.testing.assert_allclose(select.b.val, _FP16_SAFE_MASK_FILL, rtol=1e-6)
@@ -1068,11 +1121,19 @@ class TestSafeSoftmaxWrapper:
     """`torch._safe_softmax` zeroes rows that are entirely -inf; peel that."""
 
     @staticmethod
-    def _assert_peeled(prog):
+    def _assert_peeled(prog, *, allow_row_gate: bool = False):
         ops = get_op_types_in_program(prog)
         assert ops.count("scaled_dot_product_attention") == 1
-        for op_type in ("softmax", "select", "reduce_max", "reduce_min", "equal", "not_equal"):
+        forbidden = ("softmax", "select", "reduce_min", "equal", "not_equal")
+        if not allow_row_gate:
+            forbidden = (*forbidden, "reduce_max")
+        for op_type in forbidden:
             assert op_type not in ops, f"{op_type} was left behind: {ops}"
+        if allow_row_gate:
+            # The wrapper's int32 reduction over `scores != -inf` is gone; only
+            # the float row-validity gate on the finite mask remains.
+            rmax_ops = [op for op in _ops(prog) if op.op_type == "reduce_max"]
+            assert all(types.is_float(op.inputs["x"].dtype) for op in rmax_ops)
 
     def test_wrapper_is_peeled_when_there_is_no_mask(self):
         @mb.program(input_specs=_qkv_specs(), opset_version=ct.target.iOS18)
@@ -1183,7 +1244,7 @@ class TestSafeSoftmaxWrapper:
             return mb.matmul(x=safe, y=v, transpose_y=False)
 
         _apply(prog)
-        self._assert_peeled(prog)
+        self._assert_peeled(prog, allow_row_gate=True)
 
     def test_wrapper_is_kept_for_a_neg_inf_select_fill(self):
         """A -inf fill *can* produce an all -inf row, which the wrapper zeroes."""
@@ -1418,12 +1479,7 @@ class TestFuseAttentionToSdpaEndToEnd:
 
     @pytest.mark.parametrize("fp16", [False, True])
     def test_fully_masked_row_stays_finite(self, fp16):
-        """The additive mask keeps a fully masked row finite in both fp32 and fp16.
-
-        As documented on `finite_fill_mask`, an additive mask guarantees
-        finiteness on a fully masked row (unlike a boolean/-inf mask, which
-        turns it into NaN), while unmasked rows match JAX within dtype tolerance.
-        """
+        """A fully masked batch matches JAX's uniform `mean(V)` in both fp32 and fp16."""
         def attention(q, k, v, mask):
             scores = jnp.einsum("bhld,bhsd->bhls", q, k) / jnp.sqrt(4.0)
             scores = jnp.where(mask[:, None, None, :], scores, -1e9)
@@ -1436,21 +1492,11 @@ class TestFuseAttentionToSdpaEndToEnd:
         v = jax.random.normal(key, (2, 3, 7, 4), jnp.float32)
         mask = jnp.array([[False] * 7, [True] * 7])
 
-        expected = np.asarray(jax.jit(attention)(q, k, v, mask))
-        hlo_module = export_hlo_module(attention, [q, k, v, mask])
-        _, cml_model = _convert_hlo_module(hlo_module, fp16=fp16)
+        # Strict fp32 comparison on all batches (both all-masked batch 0 and
+        # unmasked batch 1), and dtype-appropriate tolerance in fp16.
+        tol_kwargs = {"atol": 2e-2, "rtol": 2e-2} if fp16 else {}
+        cml_model = run_and_compare_specific_input(attention, [q, k, v, mask], fp16=fp16, **tol_kwargs)
         self._assert_fused(cml_model)
-
-        in_names, out_names, _ = model_io_names(cml_model)
-        feed = {
-            name: np.array(val, dtype=np.float32) if val.dtype == jnp.bool_ else np.array(val)
-            for name, val in zip(in_names, [q, k, v, mask])
-        }
-        got = np.asarray(cml_model.predict(feed)[out_names[0]])
-        assert np.isfinite(got).all(), f"Expected finite output, got {np.isnan(got).sum()} NaNs"
-        tol = 2e-2 if fp16 else 1e-4
-        # Batch 1 is unmasked and must match JAX; batch 0 is all-masked and must stay finite.
-        np.testing.assert_allclose(got[1], expected[1], atol=tol, rtol=tol)
 
 
 def _f32(*shape):
@@ -1729,10 +1775,10 @@ class TestFuseAttentionToSdpaFp16Pipeline:
         sdpa = next(op for op in main_ops if op.op_type == "scaled_dot_product_attention")
         assert sdpa.query.dtype == types.fp16
         assert sdpa.attn_mask.dtype == types.fp16
-        # No op building the mask may stay in fp32: `add_fp16_cast` keeps an op
-        # in fp32 when a constant overflows fp16 (a -1e9 fill), and fp32 ops are
-        # not ANE-eligible, so the mask chain would split off the ANE segment.
-        stack, seen = [sdpa.attn_mask], set()
+        # No op building the mask or query gate may stay in fp32: `add_fp16_cast`
+        # keeps an op in fp32 when a constant overflows fp16 (a -1e9 fill), and
+        # fp32 ops are not ANE-eligible, so the chain would split off the ANE segment.
+        stack, seen = [sdpa.attn_mask, sdpa.query], set()
         while stack:
             op = stack.pop().op
             if op is None or id(op) in seen:
@@ -1740,7 +1786,7 @@ class TestFuseAttentionToSdpaFp16Pipeline:
             seen.add(id(op))
             for out in op.outputs:
                 if types.is_float(out.dtype):
-                    assert out.dtype == types.fp16, f"{op.op_type} `{op.name}` in the mask chain is {out.dtype}"
+                    assert out.dtype == types.fp16, f"{op.op_type} `{op.name}` in the SDPA input chain is {out.dtype}"
             for var in op.inputs.values():
                 stack.extend(var if isinstance(var, (list, tuple)) else [var])
 
@@ -1791,32 +1837,67 @@ class TestFuseAttentionToSdpaFp16Pipeline:
         self._assert_fused_fp16(cml_model)
 
     def test_fully_masked_row_with_negative_scores_stays_finite_in_fp16(self):
-        """A `-3e4` clamp keeps `score + fill` finite in fp16 even for strongly negative scores."""
+        """Row-gating keeps fully masked rows finite and uniform even with large negative scores."""
         def attention(q, k, v, mask):
             scores = jnp.einsum("bhld,bhsd->bhls", q, k) / jnp.sqrt(4.0)
             scores = jnp.where(mask, scores, -1e9)
             weights = jax.nn.softmax(scores, axis=-1)
             return jnp.einsum("bhls,bhsd->bhld", weights, v)
 
-        # dot(q, k) / sqrt(4) = -100, which would overflow `-65504 + (-100) = -inf` in fp16.
-        q = jnp.full((2, 3, 5, 4), -10.0, dtype=jnp.float32)
-        k = jnp.full((2, 3, 7, 4), 5.0, dtype=jnp.float32)
+        # dot(q, k) / sqrt(4) ~ -100 with per-key variation; would overflow `-65504 + score`
+        # and would not round away at `-3e4` without row-gating.
+        q = jnp.full((2, 3, 5, 4), -10.0, dtype=jnp.float32) + jax.random.normal(jax.random.PRNGKey(0), (2, 3, 5, 4))
+        k = jnp.full((2, 3, 7, 4), 5.0, dtype=jnp.float32) + jax.random.normal(jax.random.PRNGKey(1), (2, 3, 7, 4))
         v = jax.random.normal(jax.random.PRNGKey(2), (2, 3, 7, 4), jnp.float32)
         mask = jnp.broadcast_to(jnp.array([[False] * 7, [True] * 7])[:, None, None, :], (2, 1, 5, 7))
 
-        expected = np.asarray(jax.jit(attention)(q, k, v, mask))
-        hlo_module = export_hlo_module(attention, [q, k, v, mask])
-        _, cml_model = _convert_hlo_module(hlo_module, fp16=True)
+        cml_model = run_and_compare_specific_input(
+            attention, [q, k, v, mask], atol=2e-2, rtol=2e-2, fp16=True
+        )
         self._assert_fused_fp16(cml_model)
 
-        in_names, out_names, _ = model_io_names(cml_model)
-        feed = {
-            name: np.array(val, dtype=np.float32) if val.dtype == jnp.bool_ else np.array(val)
-            for name, val in zip(in_names, [q, k, v, mask])
-        }
-        got = np.asarray(cml_model.predict(feed)[out_names[0]])
-        assert np.isfinite(got).all(), f"Expected finite output, got {np.isnan(got).sum()} NaNs"
-        np.testing.assert_allclose(got[1], expected[1], atol=2e-2, rtol=2e-2)
+    @pytest.mark.parametrize("fp16", [False, True])
+    def test_jax_dot_product_attention_fully_masked_padding_rows(self, fp16):
+        """Padding mask `(B, 1, L, S)` with both partial and fully masked query rows."""
+        def attention(q, k, v, mask):
+            return jax.nn.dot_product_attention(q, k, v, mask=mask, implementation="xla")
+
+        q = jax.random.normal(jax.random.PRNGKey(0), (2, 5, 3, 4), jnp.float32)
+        k = jax.random.normal(jax.random.PRNGKey(1), (2, 7, 3, 4), jnp.float32)
+        v = jax.random.normal(jax.random.PRNGKey(2), (2, 7, 3, 4), jnp.float32)
+        mask = np.zeros((2, 1, 5, 7), dtype=bool)
+        mask[0, 0, :3, :4] = True  # rows 3..4 fully masked
+        mask[1, 0, :4, :6] = True  # row 4 fully masked
+        tol_kwargs = {"atol": 2e-2, "rtol": 2e-2} if fp16 else {}
+        cml_model = run_and_compare_specific_input(
+            attention, [q, k, v, jnp.array(mask)], fp16=fp16, **tol_kwargs
+        )
+        if fp16:
+            self._assert_fused_fp16(cml_model)
+        else:
+            assert get_model_instruction_types(cml_model).count("scaled_dot_product_attention") == 1
+
+    @pytest.mark.parametrize("fp16", [False, True])
+    def test_jax_dot_product_attention_bias_and_fully_masked_rows(self, fp16):
+        """Bias + padding mask `(B, 1, L, S)` with fully masked query rows."""
+        def attention(q, k, v, bias, mask):
+            return jax.nn.dot_product_attention(q, k, v, bias=bias, mask=mask, implementation="xla")
+
+        q = jax.random.normal(jax.random.PRNGKey(0), (2, 5, 3, 4), jnp.float32)
+        k = jax.random.normal(jax.random.PRNGKey(1), (2, 7, 3, 4), jnp.float32)
+        v = jax.random.normal(jax.random.PRNGKey(2), (2, 7, 3, 4), jnp.float32)
+        bias = jax.random.normal(jax.random.PRNGKey(3), (2, 3, 5, 7), jnp.float32)
+        mask = np.zeros((2, 1, 5, 7), dtype=bool)
+        mask[0, 0, :3, :4] = True  # rows 3..4 fully masked
+        mask[1, 0, :4, :6] = True  # row 4 fully masked
+        tol_kwargs = {"atol": 2e-2, "rtol": 2e-2} if fp16 else {}
+        cml_model = run_and_compare_specific_input(
+            attention, [q, k, v, bias, jnp.array(mask)], fp16=fp16, **tol_kwargs
+        )
+        if fp16:
+            self._assert_fused_fp16(cml_model)
+        else:
+            assert get_model_instruction_types(cml_model).count("scaled_dot_product_attention") == 1
 
     def test_jax_dot_product_attention_with_mask_fp16_pipeline(self):
         def attention(q, k, v, mask):
@@ -1838,12 +1919,13 @@ class TestFuseAttentionToSdpaFp16Pipeline:
         def attention(q, k, v):
             return jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation="xla")
 
-        self._assert_fused_fp16(
-            run_and_compare(
-                attention, [_f32(2, 5, 3, 4), _f32(2, 5, 3, 4), _f32(2, 5, 3, 4)],
-                atol=2e-2, rtol=2e-2, fp16=True,
-            )
+        cml_model = run_and_compare(
+            attention, [_f32(2, 5, 3, 4), _f32(2, 5, 3, 4), _f32(2, 5, 3, 4)],
+            atol=2e-2, rtol=2e-2, fp16=True,
         )
+        self._assert_fused_fp16(cml_model)
+        # Static causal masks have no all-False rows, so no row gate is emitted.
+        assert "reduce_max" not in get_model_instruction_types(cml_model)
 
     def test_jax_dot_product_attention_with_bias_and_mask_fp16_pipeline(self):
         def attention(q, k, v, bias, mask):

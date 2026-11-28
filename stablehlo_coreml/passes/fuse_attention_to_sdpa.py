@@ -858,13 +858,31 @@ def _within_bound(dim, bound: int | None) -> bool:
     return int(dim) <= bound
 
 
-def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
-    """Build SDPA's ``attn_mask`` from the matched additive / ``select`` masks.
+def _may_have_fully_masked_row(mask_var) -> bool:
+    """True unless ``mask_var`` is a constant with at least one True per row."""
+    val = getattr(mask_var, "val", None)
+    if val is None:
+        return True
+    arr = np.asarray(val, dtype=bool)
+    return not bool(arr.any(axis=-1).all() if arr.ndim > 0 else arr)
 
-    Either may be absent; when both are present the additive one is applied
-    first (the backward walk rejects the other order), so the block computes
-    ``select(cond, scores + bias, fill)`` and the equivalent single mask is
-    ``select(cond, bias, fill)``.
+
+def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
+    """Build SDPA's ``(attn_mask, query_gate)`` from the matched masks.
+
+    Either an additive bias or a ``select`` mask may be absent; when both are
+    present the additive one is applied first (the backward walk rejects the
+    other order), so the block computes ``select(cond, scores + bias, fill)``
+    and the equivalent single mask is ``select(cond, bias, fill)``.
+
+    For a finite ``select`` fill in ``"additive"`` mode, ``query_gate`` is a
+    ``0.0``/``1.0`` per-row indicator (``any(mask, axis=-1, keepdims=True)``)
+    when the mask can contain an all-False row, and ``None`` otherwise (for
+    example, a static causal mask). Multiplying ``query`` by ``query_gate``
+    zeroes out ``Q @ K^T`` on fully-masked rows while zeroing ``attn_mask`` on
+    those same rows, so SDPA sees all-zero logits and produces the exact
+    uniform ``mean(V)`` that ``select(mask, scores, fill)`` produces -- in both
+    fp32 and fp16, regardless of score magnitude or internal SDPA precision.
     """
     softmax_op = pattern.softmax_op
 
@@ -889,6 +907,18 @@ def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
             name=name,
         )
 
+    def row_any_valid(float_mask):
+        # Per-row indicator in {0.0, 1.0} with shape `[..., L_m, 1]`, which
+        # broadcasts directly over both `query` (`[..., L, E]`) and `attn_mask`
+        # (`[..., L, S]`), stays fp16/ANE-eligible, and handles symbolic dims.
+        return mb.reduce_max(
+            x=float_mask,
+            axes=[len(float_mask.shape) - 1],
+            keep_dims=True,
+            before_op=before_op,
+            name=softmax_op.name + "_mask_any",
+        )
+
     bias = None
     if pattern.add_var is not None:
         bias = to_sdpa_space(pattern.add_var, softmax_op.name + "_bias")
@@ -903,7 +933,7 @@ def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
             )
 
     if pattern.select_cond is None:
-        return to_query_dtype(bias, softmax_op.name + "_bias_cast")
+        return to_query_dtype(bias, softmax_op.name + "_bias_cast"), None
 
     mask = to_sdpa_space(pattern.select_cond, softmax_op.name + "_mask")
     if mask is None:
@@ -920,7 +950,9 @@ def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
         # A boolean `attn_mask` cannot carry the bias too, so the two collapse
         # into one float mask. `bool` mode asks for the -inf semantics;
         # additive mode clamps finite fills so fp16 conversion cannot overflow
-        # them to -inf.
+        # them to -inf and gates fully-masked rows to 0.0 (paired with zeroing
+        # `query` on those rows) so their softmax stays uniform.
+        is_finite_additive = not math.isinf(fill) and finite_fill_mask != "bool"
         if not math.isinf(fill):
             fill = -math.inf if finite_fill_mask == "bool" else max(fill, _FP16_SAFE_MASK_FILL)
         combined = mb.select(
@@ -930,21 +962,49 @@ def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
             before_op=before_op,
             name=softmax_op.name + "_mask_bias",
         )
-        return to_query_dtype(combined, softmax_op.name + "_mask_bias_cast")
+        combined = to_query_dtype(combined, softmax_op.name + "_mask_bias_cast")
+        if is_finite_additive and _may_have_fully_masked_row(mask):
+            float_mask = mb.cast(
+                x=mask,
+                dtype=types.builtin_to_string(query.dtype),
+                before_op=before_op,
+                name=softmax_op.name + "_mask_f",
+            )
+            any_valid = row_any_valid(float_mask)
+            # On fully-masked rows `combined` holds finite `fill` everywhere, so
+            # multiplying by `any_valid == 0.0` zeroes the row cleanly (no NaN
+            # even if `bias` contained inf/nan at masked positions, because the
+            # `select` already replaced them with `fill`).
+            combined = mb.mul(
+                x=combined,
+                y=any_valid,
+                before_op=before_op,
+                name=softmax_op.name + "_mask_bias_row",
+            )
+            return combined, any_valid
+        return combined, None
 
     if math.isinf(fill) or finite_fill_mask == "bool":
         # A -inf fill and SDPA's boolean mask have identical semantics.
-        return mask
+        return mask, None
 
     # A finite fill (-1e9, torch's `finfo(dtype).min`, ...) keeps a fully masked
-    # row finite, where a boolean mask would turn it into NaN. An additive mask
-    # preserves that -- and only that. `select` *replaces* the row with `fill`,
-    # so softmax makes it uniform; adding `fill` shifts the scores instead, and
-    # softmax is shift invariant, so the row comes out as softmax(scores) when
-    # `score + fill` does not round `score` away. Clamping to
-    # `_FP16_SAFE_MASK_FILL` keeps the mask finite in fp16 (avoiding
-    # `0.0 * (-inf) = NaN` and keeping the ops ANE-resident) while still
-    # suppressing masked keys (`exp(-3e4) == 0`).
+    # row finite and uniform (`mean(V)`), where a boolean mask would turn it
+    # into NaN. Clamping to `_FP16_SAFE_MASK_FILL` keeps the mask finite and
+    # ANE-resident in fp16 (avoiding `0.0 * (-inf) = NaN` under `add_fp16_cast`)
+    # while still suppressing masked keys (`exp(-3e4) == 0`).
+    #
+    # Adding `-3e4` alone would shift scores without rounding them away in fp32
+    # (and in fp16 whenever scores exceed half-ulp or CoreML's SDPA accumulates
+    # in fp32), turning fully-masked rows into `softmax(scores)` instead of
+    # uniform. Instead, when the mask may contain an all-False row, we compute
+    # `any_valid = reduce_max(float_mask, axis=-1, keep_dims=True)` and emit
+    # `(any_valid - float_mask) * fill` alongside `query * any_valid`:
+    # - partially/unmasked rows (`any_valid == 1`): identical to `(1 - mask) * fill`
+    #   and untouched `query`;
+    # - fully-masked rows (`any_valid == 0`): `query == 0` and `attn_mask == 0`,
+    #   so logits are identically 0, softmax is exact `1/S` in fp32 and fp16,
+    #   and BNNS's fp16 SDPA kernel cannot overflow `fill * sqrt(E)` on them.
     fill = max(fill, _FP16_SAFE_MASK_FILL)
     float_mask = mb.cast(
         x=mask,
@@ -952,18 +1012,29 @@ def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
         before_op=before_op,
         name=softmax_op.name + "_mask_f",
     )
-    inverted = mb.sub(
-        x=_np_scalar(1.0, query.dtype),
-        y=float_mask,
-        before_op=before_op,
-        name=softmax_op.name + "_mask_inv",
-    )
-    return mb.mul(
+    if _may_have_fully_masked_row(mask):
+        any_valid = row_any_valid(float_mask)
+        inverted = mb.sub(
+            x=any_valid,
+            y=float_mask,
+            before_op=before_op,
+            name=softmax_op.name + "_mask_inv",
+        )
+    else:
+        any_valid = None
+        inverted = mb.sub(
+            x=_np_scalar(1.0, query.dtype),
+            y=float_mask,
+            before_op=before_op,
+            name=softmax_op.name + "_mask_inv",
+        )
+    attn_mask = mb.mul(
         x=inverted,
         y=_np_scalar(fill, query.dtype),
         before_op=before_op,
         name=softmax_op.name + "_mask_add",
     )
+    return attn_mask, any_valid
 
 
 def _validate_operands(query, key, value, n_batch: int) -> bool:
@@ -1051,15 +1122,33 @@ def _try_fuse(softmax_op, block, options: _Options) -> bool:
         return False
 
     attn_mask = None
+    query_gate = None
     if pattern.has_mask:
-        attn_mask = _build_mask(pattern, space, matmul_1, seq_len, query, options.finite_fill_mask)
-        if attn_mask is None:
+        built = _build_mask(pattern, space, matmul_1, seq_len, query, options.finite_fill_mask)
+        if built is None:
             return False
+        attn_mask, query_gate = built
 
     # -- scale: SDPA always divides by sqrt(E) ------------------------------
     scale = 1.0 if pattern.scale is None else float(pattern.scale)
     factor = scale * math.sqrt(embedding)
-    if factor != 1.0:
+    if query_gate is not None:
+        # Fold any non-default query scale into the compact per-row gate so
+        # `query` is still multiplied only once.
+        if factor != 1.0:
+            query_gate = mb.mul(
+                x=query_gate,
+                y=_np_scalar(factor, query.dtype),
+                before_op=matmul_1,
+                name=softmax_op.name + "_query_gate_scaled",
+            )
+        query = mb.mul(
+            x=query,
+            y=query_gate,
+            before_op=matmul_1,
+            name=softmax_op.name + "_query_gated",
+        )
+    elif factor != 1.0:
         query = mb.mul(
             x=query,
             y=_np_scalar(factor, query.dtype),
@@ -1127,15 +1216,16 @@ class fuse_attention_to_sdpa(RewritePass):
       large but finite negative number (``-1e9``, ``torch.finfo(dtype).min``).
       ``"additive"`` (the default) emits a float mask with the fill clamped to
       ``-3e4`` so it stays strictly finite in fp16 (avoiding ``0 * -inf = NaN``
-      under CoreML's ``add_fp16_cast`` pass and keeping the ops ANE-resident)
-      while still keeping a fully masked row finite and NaN-free as the original
-      graph did; ``"bool"`` emits the boolean condition instead, which is
-      cheaper but turns such rows into NaN. What ``"additive"`` does *not*
-      reproduce is the value of a fully masked row: ``select`` replaces the
-      scores with ``fill`` and softmax makes the row uniform, whereas adding
-      ``fill`` shifts the scores by a constant and leaves softmax(scores)
-      untouched unless ``score + fill`` rounds back to ``fill``. Only a fill of
-      exactly ``-inf`` maps to a boolean mask unconditionally.
+      under CoreML's ``add_fp16_cast`` pass and keeping the ops ANE-resident).
+      When the mask can contain an all-False (fully masked) row, it also gates
+      ``query`` and ``attn_mask`` by ``any(mask, axis=-1, keepdims=True)`` so
+      that fully masked rows see all-zero SDPA logits and produce the exact
+      uniform ``mean(V)`` that ``select(mask, scores, fill)`` produces in both
+      fp32 and fp16, while partially/unmasked rows are untouched (and static
+      masks with no all-False rows, such as causal masks, emit no extra ops);
+      ``"bool"`` emits the boolean condition instead, which is cheaper but
+      turns fully masked rows into NaN. Only a fill of exactly ``-inf`` maps
+      to a boolean mask unconditionally.
     - ``max_head_dim`` / ``max_key_len``: leave an attention block unfused when
       its head dimension ``E``, respectively its key length ``S``, is larger
       than the bound (or symbolic, i.e. unknown). ``None`` (the default) fuses
