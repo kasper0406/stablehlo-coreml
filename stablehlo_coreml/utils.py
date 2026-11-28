@@ -56,6 +56,13 @@ def fix_scalar_tensor(tensor):
 
 def zero_tensor(shape, dtype):
     """Create a zero tensor without embedding a dense zero constant."""
+    if isinstance(shape, Var):
+        mil_dtype = types.numpy_type_to_builtin_type(dtype)
+        fill_dtype = types.int32 if (types.is_int(mil_dtype) and mil_dtype != types.int32) else mil_dtype
+        zeros = mb.fill(shape=shape, value=types.nptype_from_builtin(fill_dtype)(0))
+        if fill_dtype != mil_dtype:
+            zeros = mb.cast(x=zeros, dtype=dtype_str(mil_dtype))
+        return zeros
     if len(shape) == 0:
         return np.zeros(shape, dtype=dtype)
     return mb.tile(x=np.zeros((1,) * len(shape), dtype=dtype), reps=shape)
@@ -201,11 +208,20 @@ def iterate_indexes_in_shapes(func, shapes: list, init_values: list, unroll_limi
     fully un-rolled into MIL instructions. Otherwise it will be constructed as
     a dynamic while loop executed at runtime.
     """
-    shapes_elements = [reduce(lambda a, b: a * b, shape, 1) for shape in shapes]
-    total_iterations = reduce(lambda a, b: a * b, shapes_elements, 1)
+    def _mul_dim(a, b):
+        if isinstance(a, Var) or isinstance(b, Var):
+            return mb.mul(
+                x=a if isinstance(a, Var) else np.int32(a),
+                y=b if isinstance(b, Var) else np.int32(b),
+            )
+        return a * b
+
+    has_dynamic = any(isinstance(dim, Var) for shape in shapes for dim in shape)
+    shapes_elements = [reduce(_mul_dim, shape, 1) for shape in shapes]
+    total_iterations = reduce(_mul_dim, shapes_elements, 1)
 
     results = init_values
-    if total_iterations <= unroll_limit:
+    if not has_dynamic and total_iterations <= unroll_limit:
         # Fully unroll the loop
         ranges = [itertools.product(*[range(dim) for dim in shape]) for shape in shapes]
         for indexes in itertools.product(*ranges):
@@ -217,7 +233,7 @@ def iterate_indexes_in_shapes(func, shapes: list, init_values: list, unroll_limi
             acc = 1
             for i in reversed(lst):
                 res.append(acc)
-                acc *= i
+                acc = _mul_dim(acc, i)
             return list(reversed(res))
         integer_index_strides = suffix_product(shapes_elements)
         index_strides = [suffix_product(shape) for shape in shapes]
@@ -235,7 +251,8 @@ def iterate_indexes_in_shapes(func, shapes: list, init_values: list, unroll_limi
             # Map the integer index in the shapes to an actual shaped index
             indexes = [
                 mb.concat(values=[
-                    mb.mod(x=mb.floor_div(x=idx, y=stride), y=dim) for stride, dim in zip(strides, shape)
+                    fix_scalar_tensor(mb.mod(x=mb.floor_div(x=idx, y=stride), y=dim))
+                    for stride, dim in zip(strides, shape)
                 ], axis=0)
                 if len(shape) > 0 else []
                 for idx, strides, shape in zip(integer_indexes, index_strides, shapes)

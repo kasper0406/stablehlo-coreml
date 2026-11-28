@@ -20,25 +20,42 @@ import numpy as np
 from coremltools.converters.mil.mil import Builder as mb
 from coremltools.converters.mil.mil import types
 from coremltools.converters.mil.mil.passes.pass_registry import register_pass
+from coremltools.converters.mil.mil.types.symbolic import any_symbolic, is_symbolic
 
-from .pattern_utils import RewritePass, sole_consumer, uniform_const_operand
+from .pattern_utils import RewritePass, dims_equal, sole_consumer, uniform_const_operand
 
 
 def _scalar_operand(op):
-    """Like :func:`uniform_const_operand`, but only for single-element constants.
+    """Like :func:`uniform_const_operand`, but only when the constant does not broadcast ``other``.
 
     Returns ``(const_value, other_var)``, or ``None`` when no operand is a
-    uniform compile-time constant or when that constant is not rank-0/1 (a
-    constant with a real shape would broadcast the output, which ``scaled_tanh``
-    cannot do).
+    uniform compile-time constant or when that constant would broadcast the
+    output beyond ``other``'s shape (which ``scaled_tanh`` cannot do).
     """
     operand = uniform_const_operand(op)
     if operand is None:
         return None
     value, other = operand
     const = op.y if op.x is other else op.x
-    if const.shape is not None and int(np.prod(const.shape)) != 1:
-        return None
+    if const.shape is not None:
+        if any_symbolic(const.shape):
+            # Scalar constants broadcast to a symbolic shape arrive as
+            # `mb.fill(shape=target_shape, value=c)`. Fusing is safe only when
+            # `other` already carries the full output shape.
+            out_shape = op.outputs[0].shape
+            if (
+                other.shape is None
+                or out_shape is None
+                or len(other.shape) != len(out_shape)
+                or any(
+                    (is_symbolic(o) and not is_symbolic(d))
+                    or (not is_symbolic(o) and not dims_equal(d, o))
+                    for d, o in zip(other.shape, out_shape)
+                )
+            ):
+                return None
+        elif int(np.prod(const.shape)) != 1:
+            return None
     return value, other
 
 

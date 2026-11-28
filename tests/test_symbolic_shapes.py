@@ -18,7 +18,7 @@ from jax._src.lib.mlir import ir
 
 from stablehlo_coreml.converter import convert
 from stablehlo_coreml.translation_context import DYNAMIC_DIM_SENTINEL, TranslationContext
-from tests.utils import run_and_compare_symbolic
+from tests.utils import get_model_instruction_types, run_and_compare_symbolic
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -390,18 +390,375 @@ def test_symbolic_reshape():
     run_and_compare_symbolic(f, specs, test_shapes)
 
 
-def test_symbolic_dynamic_iota_unsupported_raises():
-    """DynamicIotaOp with rank > 1 should raise ValueError."""
-    mlir_text = """
-    module {
-      func.func public @main(%arg0: tensor<2xi32>) -> tensor<2x3xi64> {
-        %0 = stablehlo.dynamic_iota %arg0, dim = 0 : (tensor<2xi32>) -> tensor<2x3xi64>
-        return %0 : tensor<2x3xi64>
-      }
-    }
-    """
-    context = jax_mlir.make_ir_context()
-    hlo_module = ir.Module.parse(mlir_text, context=context)
+def test_symbolic_dynamic_iota_rank2():
+    """DynamicIotaOp with rank > 1 along both dim=0 and dim=1."""
+    def f_dim0(x):
+        return jnp.broadcast_to(jnp.arange(x.shape[0], dtype=jnp.int32)[:, None], x.shape)
 
-    with pytest.raises(ValueError, match=r"DynamicIotaOp with rank=2.*is not yet supported"):
-        convert(hlo_module, minimum_deployment_target=ct.target.iOS18)
+    def f_dim1(x):
+        return jnp.broadcast_to(jnp.arange(x.shape[1], dtype=jnp.int32)[None, :], x.shape)
+
+    (n,) = _sym("n")
+    specs = [jax.ShapeDtypeStruct((n, 4), jnp.float32)]
+    test_shapes = [
+        (np.zeros((1, 4), dtype=np.float32),),
+        (np.zeros((5, 4), dtype=np.float32),),
+    ]
+    run_and_compare_symbolic(f_dim0, specs, test_shapes)
+    run_and_compare_symbolic(f_dim1, specs, test_shapes)
+
+
+# ---------------------------------------------------------------------------
+# Follow-up symbolic-shape regression tests
+# ---------------------------------------------------------------------------
+
+def test_symbolic_dynamic_update_slice():
+    """dynamic_update_slice with a symbolic update dimension."""
+    def f(buf, updates, start):
+        return jax.lax.dynamic_update_slice(buf, updates, (0, start, 0, 0))
+
+    (t,) = export.symbolic_shape("t", constraints=["t <= 16"])
+    specs = [
+        jax.ShapeDtypeStruct((1, 16, 2, 4), jnp.float32),
+        jax.ShapeDtypeStruct((1, t, 2, 4), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.int32),
+    ]
+    rng = np.random.default_rng(0)
+    buf = rng.standard_normal((1, 16, 2, 4)).astype(np.float32)
+    test_shapes = [
+        (buf, rng.standard_normal((1, 1, 2, 4)).astype(np.float32), np.array(3, dtype=np.int32)),
+        (buf, rng.standard_normal((1, 5, 2, 4)).astype(np.float32), np.array(7, dtype=np.int32)),
+        (buf, rng.standard_normal((1, 4, 2, 4)).astype(np.float32), np.array(14, dtype=np.int32)),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, range_dim_max=16)
+
+
+def test_symbolic_logit_softcap():
+    """fuse_logit_softcap must handle symbolic mb.fill constants without crashing."""
+    def f(x):
+        return jnp.tanh(x / 30.0) * 30.0
+
+    (n,) = _sym("n")
+    specs = [jax.ShapeDtypeStruct((n, 8), jnp.float32)]
+    rng = np.random.default_rng(1)
+    test_shapes = [
+        (rng.standard_normal((1, 8)).astype(np.float32) * 10.0,),
+        (rng.standard_normal((7, 8)).astype(np.float32) * 10.0,),
+    ]
+    cml_model = run_and_compare_symbolic(f, specs, test_shapes)
+    ops = get_model_instruction_types(cml_model)
+    assert ops.count("scaled_tanh") == 1
+    assert "tanh" not in ops
+
+
+def test_symbolic_dot_general_batch_dim():
+    """Batched matmul (B, 4, 8) @ (B, 8, 16) with symbolic batch dim B."""
+    def f(x, y):
+        return jnp.matmul(x, y)
+
+    (b,) = _sym("b")
+    specs = [
+        jax.ShapeDtypeStruct((b, 4, 8), jnp.float32),
+        jax.ShapeDtypeStruct((b, 8, 16), jnp.float32),
+    ]
+    rng = np.random.default_rng(2)
+    test_shapes = [
+        (rng.standard_normal((1, 4, 8)).astype(np.float32), rng.standard_normal((1, 8, 16)).astype(np.float32)),
+        (rng.standard_normal((5, 4, 8)).astype(np.float32), rng.standard_normal((5, 8, 16)).astype(np.float32)),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, atol=1e-3)
+
+
+def test_symbolic_dot_general_multi_symbolic_batch_and_result():
+    """Einsum with symbolic batch AND symbolic result dims: bsd,dhk->bshk."""
+    def f(x, w):
+        return jnp.einsum("bsd,dhk->bshk", x, w)
+
+    (b, s) = _sym("b, s")
+    specs = [
+        jax.ShapeDtypeStruct((b, s, 8), jnp.float32),
+        jax.ShapeDtypeStruct((8, 2, 4), jnp.float32),
+    ]
+    rng = np.random.default_rng(3)
+    w = rng.standard_normal((8, 2, 4)).astype(np.float32)
+    test_shapes = [
+        (rng.standard_normal((1, 1, 8)).astype(np.float32), w),
+        (rng.standard_normal((3, 5, 8)).astype(np.float32), w),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, atol=1e-3)
+
+
+def test_symbolic_dot_general_batch_multi_contract():
+    """Batched einsum with symbolic batch and multiple contracting dims."""
+    def f(x, y):
+        return jnp.einsum("bmij,bijn->bmn", x, y)
+
+    (b,) = _sym("b")
+    specs = [
+        jax.ShapeDtypeStruct((b, 4, 2, 3), jnp.float32),
+        jax.ShapeDtypeStruct((b, 2, 3, 5), jnp.float32),
+    ]
+    rng = np.random.default_rng(4)
+    test_shapes = [
+        (rng.standard_normal((1, 4, 2, 3)).astype(np.float32), rng.standard_normal((1, 2, 3, 5)).astype(np.float32)),
+        (rng.standard_normal((4, 4, 2, 3)).astype(np.float32), rng.standard_normal((4, 2, 3, 5)).astype(np.float32)),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, atol=1e-3)
+
+
+def test_symbolic_gather_operand_dim():
+    """Gather along a symbolic operand dimension."""
+    def f(x, idx):
+        return x[idx]
+
+    (n,) = _sym("n")
+    specs = [
+        jax.ShapeDtypeStruct((n, 8), jnp.float32),
+        jax.ShapeDtypeStruct((4,), jnp.int32),
+    ]
+    rng = np.random.default_rng(5)
+    test_shapes = [
+        (rng.standard_normal((5, 8)).astype(np.float32), np.array([0, 2, 4, 1], dtype=np.int32)),
+        (rng.standard_normal((12, 8)).astype(np.float32), np.array([11, 0, 5, 100], dtype=np.int32)),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_gather_nd_operand_dims():
+    """Multi-index gather_nd along symbolic operand dimensions."""
+    def f(x, i, j):
+        return x[i, j]
+
+    (n, m) = _sym("n, m")
+    specs = [
+        jax.ShapeDtypeStruct((n, m, 4), jnp.float32),
+        jax.ShapeDtypeStruct((3,), jnp.int32),
+        jax.ShapeDtypeStruct((3,), jnp.int32),
+    ]
+    rng = np.random.default_rng(6)
+    test_shapes = [
+        (
+            rng.standard_normal((4, 5, 4)).astype(np.float32),
+            np.array([0, 2, 3], dtype=np.int32),
+            np.array([1, 4, 0], dtype=np.int32),
+        ),
+        (
+            rng.standard_normal((7, 6, 4)).astype(np.float32),
+            np.array([6, 1, 0], dtype=np.int32),
+            np.array([5, 2, 3], dtype=np.int32),
+        ),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_scatter_indices():
+    """Scatter with symbolic indices/updates onto a static operand."""
+    def f(x, idx, updates):
+        return x.at[idx].set(updates)
+
+    (t,) = _sym("t")
+    specs = [
+        jax.ShapeDtypeStruct((16, 8), jnp.float32),
+        jax.ShapeDtypeStruct((t,), jnp.int32),
+        jax.ShapeDtypeStruct((t, 8), jnp.float32),
+    ]
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal((16, 8)).astype(np.float32)
+    test_shapes = [
+        (x, np.array([2], dtype=np.int32), rng.standard_normal((1, 8)).astype(np.float32)),
+        (x, np.array([0, 5, 15, 99], dtype=np.int32), rng.standard_normal((4, 8)).astype(np.float32)),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_scatter_operand():
+    """Scatter with static indices onto an operand with a symbolic dim."""
+    def f(x, idx, updates):
+        return x.at[idx].add(updates)
+
+    (n,) = _sym("n")
+    specs = [
+        jax.ShapeDtypeStruct((n, 8), jnp.float32),
+        jax.ShapeDtypeStruct((4,), jnp.int32),
+        jax.ShapeDtypeStruct((4, 8), jnp.float32),
+    ]
+    rng = np.random.default_rng(8)
+    test_shapes = [
+        (
+            rng.standard_normal((6, 8)).astype(np.float32),
+            np.array([0, 2, 5, 10], dtype=np.int32),
+            rng.standard_normal((4, 8)).astype(np.float32),
+        ),
+        (
+            rng.standard_normal((12, 8)).astype(np.float32),
+            np.array([1, 3, 11, 3], dtype=np.int32),
+            rng.standard_normal((4, 8)).astype(np.float32),
+        ),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_scatter_single_index():
+    """Single-index scatter (rank-0 reduction path) on a symbolic operand."""
+    def f(x, idx, update):
+        return x.at[idx].set(update)
+
+    (n,) = _sym("n")
+    specs = [
+        jax.ShapeDtypeStruct((n, 8), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.int32),
+        jax.ShapeDtypeStruct((8,), jnp.float32),
+    ]
+    rng = np.random.default_rng(9)
+    test_shapes = [
+        (
+            rng.standard_normal((5, 8)).astype(np.float32),
+            np.array(2, dtype=np.int32),
+            rng.standard_normal((8,)).astype(np.float32),
+        ),
+        (
+            rng.standard_normal((10, 8)).astype(np.float32),
+            np.array(9, dtype=np.int32),
+            rng.standard_normal((8,)).astype(np.float32),
+        ),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_conv_transpose():
+    """Transposed convolution with a symbolic batch dimension."""
+    def f(x, w):
+        return jax.lax.conv_transpose(
+            x,
+            w,
+            strides=(2, 2),
+            padding="SAME",
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+        )
+
+    (b,) = _sym("b")
+    specs = [
+        jax.ShapeDtypeStruct((b, 4, 4, 3), jnp.float32),
+        jax.ShapeDtypeStruct((3, 3, 3, 4), jnp.float32),
+    ]
+    rng = np.random.default_rng(10)
+    kernel = rng.standard_normal((3, 3, 3, 4)).astype(np.float32)
+    test_shapes = [
+        (rng.standard_normal((1, 4, 4, 3)).astype(np.float32), kernel),
+        (rng.standard_normal((3, 4, 4, 3)).astype(np.float32), kernel),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, atol=1e-3, range_dim_max=16)
+
+
+def test_symbolic_dynamic_broadcast_concat():
+    """Runtime size-1 tensor broadcast along a symbolic dim then concatenated."""
+    def f(x, y):
+        return jnp.concatenate([jnp.broadcast_to(y, x.shape), x], axis=-1)
+
+    (n,) = _sym("n")
+    specs = [
+        jax.ShapeDtypeStruct((n, 4), jnp.float32),
+        jax.ShapeDtypeStruct((1, 4), jnp.float32),
+    ]
+    rng = np.random.default_rng(11)
+    test_shapes = [
+        (rng.standard_normal((1, 4)).astype(np.float32), rng.standard_normal((1, 4)).astype(np.float32)),
+        (rng.standard_normal((7, 4)).astype(np.float32), rng.standard_normal((1, 4)).astype(np.float32)),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_dynamic_broadcast_bool_concat():
+    """Runtime size-1 bool tensor broadcast along a symbolic dim then concatenated."""
+    def f(x, y):
+        return jnp.concatenate([jnp.broadcast_to(y, x.shape), x], axis=-1)
+
+    (n,) = _sym("n")
+    specs = [
+        jax.ShapeDtypeStruct((n, 4), jnp.bool_),
+        jax.ShapeDtypeStruct((1, 4), jnp.bool_),
+    ]
+    test_shapes = [
+        (np.array([[True, False, True, False]]), np.array([[False, True, False, True]])),
+        (
+            np.array([[True, False, True, False], [False, False, True, True], [True, True, False, False]]),
+            np.array([[False, True, False, True]]),
+        ),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float16])
+def test_symbolic_dynamic_iota_dtype(dtype):
+    """DynamicIotaOp must honour non-int32 element dtypes (f32 / f16)."""
+    def f(x):
+        return jnp.arange(x.shape[0], dtype=dtype) + x
+
+    (n,) = _sym("n")
+    np_dt = np.float16 if dtype == jnp.float16 else np.float32
+    specs = [jax.ShapeDtypeStruct((n,), dtype)]
+    test_shapes = [
+        (np.ones(1, dtype=np_dt),),
+        (np.ones(7, dtype=np_dt) * 0.5,),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, atol=1e-2 if dtype == jnp.float16 else 1e-4)
+
+
+def test_symbolic_custom_reduce():
+    """Custom reduction (while-loop fallback + zero_tensor) with symbolic dims."""
+    def f(x):
+        return jax.lax.reduce(x, np.float32(-np.inf), jnp.logaddexp, (1,))
+
+    (b,) = _sym("b")
+    specs = [jax.ShapeDtypeStruct((b, 8), jnp.float32)]
+    rng = np.random.default_rng(12)
+    test_shapes = [
+        (rng.standard_normal((1, 8)).astype(np.float32),),
+        (rng.standard_normal((5, 8)).astype(np.float32),),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, atol=1e-3)
+
+
+def test_symbolic_custom_reduce_over_symbolic_axis():
+    """Custom reduction directly over a symbolic axis."""
+    def f(x):
+        return jax.lax.reduce(x, np.float32(-np.inf), jnp.logaddexp, (0,))
+
+    (n,) = _sym("n")
+    specs = [jax.ShapeDtypeStruct((n, 4), jnp.float32)]
+    rng = np.random.default_rng(13)
+    test_shapes = [
+        (rng.standard_normal((1, 4)).astype(np.float32),),
+        (rng.standard_normal((6, 4)).astype(np.float32),),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes, atol=1e-3)
+
+
+def test_symbolic_argmax():
+    """jnp.argmax with symbolic batch dim (rank-2 DynamicIotaOp + 2-input reduce)."""
+    def f(x):
+        return jnp.argmax(x, axis=-1)
+
+    (b,) = _sym("b")
+    specs = [jax.ShapeDtypeStruct((b, 8), jnp.float32)]
+    rng = np.random.default_rng(14)
+    test_shapes = [
+        (rng.standard_normal((1, 8)).astype(np.float32),),
+        (rng.standard_normal((5, 8)).astype(np.float32),),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)
+
+
+def test_symbolic_argmax_over_symbolic_axis():
+    """jnp.argmax directly over a symbolic axis."""
+    def f(x):
+        return jnp.argmax(x, axis=0)
+
+    (n,) = _sym("n")
+    specs = [jax.ShapeDtypeStruct((n, 4), jnp.float32)]
+    rng = np.random.default_rng(15)
+    test_shapes = [
+        (rng.standard_normal((1, 4)).astype(np.float32),),
+        (rng.standard_normal((6, 4)).astype(np.float32),),
+    ]
+    run_and_compare_symbolic(f, specs, test_shapes)

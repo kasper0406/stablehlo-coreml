@@ -223,12 +223,20 @@ def compute_reduction(converter, context: TranslationContext, inputs, dimensions
     logger.warning("Falling back to while-loop implementation for reduction. This may be slower than expected!")
 
     input_rank = len(inputs[0].shape)
+    input_shape_var = mb.shape(x=inputs[0]) if any(is_symbolic(d) for d in inputs[0].shape) else None
+
+    def _dim_extent(dim):
+        size = inputs[0].shape[dim]
+        if is_symbolic(size):
+            return mb.slice_by_index(x=input_shape_var, begin=[dim], end=[dim + 1], squeeze_mask=[True])
+        return int(size)
+
     # Notice for the loops we treat both `reduce_shape` and `result_shape` as being
     # of the input rank. This is to make computing element indexes easier.
     # When updating the result, we later pick out just the result indices
     # we care about in the actual result.
-    reduce_shape = [inputs[0].shape[dim] if dim in dimensions else 1 for dim in range(input_rank)]
-    result_shape = [inputs[0].shape[dim] if dim not in dimensions else 1 for dim in range(input_rank)]
+    reduce_shape = [_dim_extent(dim) if dim in dimensions else 1 for dim in range(input_rank)]
+    result_shape = [_dim_extent(dim) if dim not in dimensions else 1 for dim in range(input_rank)]
 
     def compute_reduction_loop(result_idx, *partial_results):
         def compute_inner(element_idx, *acc):
@@ -256,7 +264,12 @@ def compute_reduction(converter, context: TranslationContext, inputs, dimensions
             for acc, result in zip(partial_results, reduction_results)
         ]
 
-    mil_results = [zero_tensor(result_type.shape, get_numpy_type(result_type)) for result_type in result_types]
+    result_dims = [dim for dim in range(input_rank) if dim not in dimensions]
+    if input_shape_var is not None and any(is_symbolic(inputs[0].shape[dim]) for dim in result_dims):
+        mil_result_shape = mb.gather(x=input_shape_var, indices=np.array(result_dims, dtype=np.int32), axis=0)
+        mil_results = [zero_tensor(mil_result_shape, get_numpy_type(result_type)) for result_type in result_types]
+    else:
+        mil_results = [zero_tensor(result_type.shape, get_numpy_type(result_type)) for result_type in result_types]
     mil_results = iterate_indexes_in_shapes(compute_reduction_loop, [result_shape], mil_results, unroll_limit=5)
     return mil_results
 
