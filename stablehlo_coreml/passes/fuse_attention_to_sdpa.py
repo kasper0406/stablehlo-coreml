@@ -79,6 +79,17 @@ _LAYOUT_OPS = frozenset({"reshape", "expand_dims", "squeeze", "transpose"})
 # A `select` fill at or below this value means "mask this key out".
 _MASK_FILL_THRESHOLD = -1e4
 
+# Lowest finite fill emitted for an additive SDPA mask. CoreML's default
+# `common::add_fp16_cast` pass downcasts fp32 constants with |val| >= 1e38
+# (e.g. `finfo(fp32).min` or JAX's `-0.7 * finfo(fp32).max`) to fp16 `-inf`,
+# turning `(1.0 - float_mask) * fill` into `0.0 * (-inf) = NaN` on every
+# unmasked position; when `query.dtype == fp16`, any fill below -65504 (such as
+# -1e9) already overflows in `_np_scalar`. Clamping to -3e4 keeps the fill exact
+# and finite in fp16 with >35k headroom against `score + fill` overflow, stays
+# ANE-resident (no fp32 fallback or `fill_like`), and still zeroes out masked
+# weights (`exp(-3e4) == 0` in both fp16 and fp32).
+_FP16_SAFE_MASK_FILL = -3e4
+
 # Ops that a boolean predicate may be routed through without changing which
 # rows it selects (a `tile` only when it merely broadcasts).
 _PREDICATE_LAYOUT_OPS = frozenset({"reshape", "expand_dims", "squeeze", "cast"})
@@ -907,9 +918,11 @@ def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
 
     if bias is not None:
         # A boolean `attn_mask` cannot carry the bias too, so the two collapse
-        # into one float mask. `bool` mode asks for the -inf semantics.
-        if not math.isinf(fill) and finite_fill_mask == "bool":
-            fill = -math.inf
+        # into one float mask. `bool` mode asks for the -inf semantics;
+        # additive mode clamps finite fills so fp16 conversion cannot overflow
+        # them to -inf.
+        if not math.isinf(fill):
+            fill = -math.inf if finite_fill_mask == "bool" else max(fill, _FP16_SAFE_MASK_FILL)
         combined = mb.select(
             cond=mask,
             a=bias,
@@ -927,9 +940,12 @@ def _build_mask(pattern, space, before_op, seq_len, query, finite_fill_mask):
     # row finite, where a boolean mask would turn it into NaN. An additive mask
     # preserves that -- and only that. `select` *replaces* the row with `fill`,
     # so softmax makes it uniform; adding `fill` shifts the scores instead, and
-    # softmax is shift invariant, so the row comes out as softmax(scores). The
-    # two agree once |fill| is large enough that `score + fill` rounds back to
-    # `fill` in the operand dtype, which is the regime the usual fills live in.
+    # softmax is shift invariant, so the row comes out as softmax(scores) when
+    # `score + fill` does not round `score` away. Clamping to
+    # `_FP16_SAFE_MASK_FILL` keeps the mask finite in fp16 (avoiding
+    # `0.0 * (-inf) = NaN` and keeping the ops ANE-resident) while still
+    # suppressing masked keys (`exp(-3e4) == 0`).
+    fill = max(fill, _FP16_SAFE_MASK_FILL)
     float_mask = mb.cast(
         x=mask,
         dtype=types.builtin_to_string(query.dtype),
@@ -1109,17 +1125,17 @@ class fuse_attention_to_sdpa(RewritePass):
 
     - ``finite_fill_mask``: how to translate a ``select`` whose fill value is a
       large but finite negative number (``-1e9``, ``torch.finfo(dtype).min``).
-      ``"additive"`` (the default) emits a float mask, which keeps a fully
-      masked row finite and NaN-free as the original graph did; ``"bool"``
-      emits the boolean condition instead, which is cheaper but turns such rows
-      into NaN. What ``"additive"`` does *not* reproduce is the value of a
-      fully masked row: ``select`` replaces the scores with ``fill`` and
-      softmax makes the row uniform, whereas adding ``fill`` leaves
-      softmax(scores) untouched. The two only coincide once ``|fill|`` is large
-      enough for ``score + fill`` to round back to ``fill`` in the operand
-      dtype -- which is what the fills in use do, but a fill sitting just at
-      the threshold does not. Only a fill of exactly ``-inf`` maps to a boolean
-      mask unconditionally.
+      ``"additive"`` (the default) emits a float mask with the fill clamped to
+      ``-3e4`` so it stays strictly finite in fp16 (avoiding ``0 * -inf = NaN``
+      under CoreML's ``add_fp16_cast`` pass and keeping the ops ANE-resident)
+      while still keeping a fully masked row finite and NaN-free as the original
+      graph did; ``"bool"`` emits the boolean condition instead, which is
+      cheaper but turns such rows into NaN. What ``"additive"`` does *not*
+      reproduce is the value of a fully masked row: ``select`` replaces the
+      scores with ``fill`` and softmax makes the row uniform, whereas adding
+      ``fill`` shifts the scores by a constant and leaves softmax(scores)
+      untouched unless ``score + fill`` rounds back to ``fill``. Only a fill of
+      exactly ``-inf`` maps to a boolean mask unconditionally.
     - ``max_head_dim`` / ``max_key_len``: leave an attention block unfused when
       its head dimension ``E``, respectively its key length ``S``, is larger
       than the bound (or symbolic, i.e. unknown). ``None`` (the default) fuses
