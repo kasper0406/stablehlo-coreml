@@ -146,3 +146,48 @@ class TestAsinhAcoshNumerics:
         expected = np.arccosh(x)
         assert np.all(np.isfinite(got)), f"Non-finite output under fp16 pipeline: {got}"
         np.testing.assert_allclose(got, expected, atol=2e-2, rtol=5e-3)
+
+
+class TestAtanhExpm1Numerics:
+    """`atanh` and `expm1` must not cancel catastrophically for small |x|."""
+
+    @pytest.mark.parametrize("dtype", [jnp.float16, jnp.float32])
+    def test_atanh_small_and_boundary(self, dtype):
+        np_dt = np.dtype(dtype)
+        vals = [-0.999, -0.5, -0.4, -1e-2, -1e-3, -1e-4, 0.0, 1e-4, 1e-3, 1e-2, 0.4, 0.5, 0.999]
+        if np_dt == np.float32:
+            vals += [1e-7, -1e-7, 1e-20]
+        x_np = np.array(vals, dtype=np_dt)
+        got = _predict_without_fp16_cast(jnp.arctanh, x_np)
+        np.testing.assert_allclose(got, np.arctanh(x_np.astype(np.float64)), rtol=4 * np.finfo(np_dt).eps, atol=0)
+
+    @pytest.mark.parametrize("dtype", [jnp.float16, jnp.float32])
+    def test_expm1_small_and_special(self, dtype):
+        np_dt = np.dtype(dtype)
+        vals = [-20.0, -3.0, -0.5, -1e-2, -1e-3, -1e-4, 0.0, 1e-4, 1e-3, 1e-2, 0.5, 3.0, 10.0]
+        if np_dt == np.float32:
+            vals += [1e-7, -1e-7, 1e-20, 80.0]
+        x_np = np.array(vals, dtype=np_dt)
+        got = _predict_without_fp16_cast(jnp.expm1, x_np)
+        np.testing.assert_allclose(got, np.expm1(x_np.astype(np.float64)), rtol=4 * np.finfo(np_dt).eps, atol=0)
+
+        special = np.array([-np.inf, np.inf, np.nan, -100.0], dtype=np_dt)
+        got = _predict_without_fp16_cast(jnp.expm1, special)
+        np.testing.assert_array_equal(got, np.array([-1.0, np.inf, np.nan, -1.0], dtype=np_dt))
+
+
+def _predict_without_fp16_cast(jax_func, x_np: np.ndarray) -> np.ndarray:
+    jitted = jax.jit(jax_func)
+    hlo_module = jitted.lower(jnp.asarray(x_np)).compiler_ir("stablehlo")
+    mil_program = convert(hlo_module, minimum_deployment_target=ct.target.iOS18)
+    pipeline = build_pass_pipeline()
+    pipeline.remove_passes(["common::add_fp16_cast"])
+    cml_model = ct.convert(
+        mil_program,
+        source="milinternal",
+        minimum_deployment_target=ct.target.iOS18,
+        pass_pipeline=pipeline,
+        compute_units=ct.ComputeUnit.CPU_ONLY,
+    )
+    in_name = cml_model.get_spec().description.input[0].name
+    return np.asarray(next(iter(cml_model.predict({in_name: x_np}).values())))
