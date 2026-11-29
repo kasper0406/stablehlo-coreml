@@ -106,11 +106,14 @@ def _convert_mil_to_coreml(
     max_complexity: int = 10_000,
     compute_units=ct.ComputeUnit.CPU_ONLY,
     ct_inputs=None,
+    fp16: bool = False,
 ):
     """Convert a MIL program to a CoreML model with standard test pipeline.
 
-    Checks complexity, removes the fp16 cast pass (see
+    Checks complexity, optionally removes the fp16 cast pass (default, see
     https://github.com/apple/coremltools/issues/2324), and runs ct.convert.
+    Pass ``fp16=True`` to keep ``common::add_fp16_cast`` and exercise the real
+    default fp16 deployment pipeline.
     """
     program_complexity = _count_program_complexity(mil_program)
     if program_complexity > max_complexity:
@@ -120,7 +123,8 @@ def _convert_mil_to_coreml(
         )
 
     pipeline = build_pass_pipeline()
-    pipeline.remove_passes(['common::add_fp16_cast'])
+    if not fp16:
+        pipeline.remove_passes(['common::add_fp16_cast'])
 
     convert_kwargs = dict(
         source="milinternal",
@@ -152,6 +156,7 @@ def _convert_hlo_module(
     max_complexity: int = 10_000,
     compute_units=ct.ComputeUnit.CPU_ONLY,
     ct_inputs=None,
+    fp16: bool = False,
 ):
     """Convert a StableHLO module to ``(mil_program, cml_model)``.
 
@@ -169,6 +174,7 @@ def _convert_hlo_module(
         max_complexity=max_complexity,
         compute_units=compute_units,
         ct_inputs=ct_inputs,
+        fp16=fp16,
     )
     return mil_program, cml_model
 
@@ -295,11 +301,13 @@ def run_and_compare_hlo_module(
     atol=1e-04,
     rtol=1e-05,
     compute_units=ct.ComputeUnit.CPU_ONLY,
+    fp16: bool = False,
 ):
     _, cml_model = _convert_hlo_module(
         hlo_module,
         max_complexity=max_complexity,
         compute_units=compute_units,
+        fp16=fp16,
     )
 
     try:
@@ -319,6 +327,7 @@ def run_and_compare_specific_input(
     atol=1e-04,
     rtol=1e-05,
     compute_units=ct.ComputeUnit.CPU_ONLY,
+    fp16: bool = False,
 ):
     """
     Converts the given `jax_func` to a CoreML model.
@@ -344,6 +353,7 @@ def run_and_compare_specific_input(
         atol=atol,
         rtol=rtol,
         compute_units=compute_units,
+        fp16=fp16,
     )
 
 
@@ -354,6 +364,7 @@ def run_and_compare(
     atol=1e-04,
     rtol=1e-05,
     compute_units=ct.ComputeUnit.CPU_ONLY,
+    fp16: bool = False,
 ):
     """
     Converts the given `jax_func` to a CoreML model.
@@ -376,6 +387,7 @@ def run_and_compare(
         atol=atol,
         rtol=rtol,
         compute_units=compute_units,
+        fp16=fp16,
     )
 
 
