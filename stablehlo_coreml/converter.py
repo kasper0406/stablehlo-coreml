@@ -1,4 +1,4 @@
-from functools import partial, reduce
+from functools import partial
 
 import numpy as np
 from coremltools import _logger as logger
@@ -9,7 +9,7 @@ from coremltools.converters.mil.mil import Function, Program, types
 from coremltools.converters.mil.mil.ops.defs._utils import (
     promote_input_dtypes,
 )
-from coremltools.converters.mil.mil.types.symbolic import any_symbolic, is_symbolic
+from coremltools.converters.mil.mil.types.symbolic import is_symbolic
 from jax._src.lib.mlir.dialects import hlo
 from jaxlib.mlir import ir, passmanager
 from jaxlib.mlir.dialects import stablehlo as stablehlo_dialect
@@ -83,10 +83,14 @@ from jaxlib.mlir.dialects.stablehlo import (
     XorOp,
 )
 
+from .broadcast import materialize_broadcast
+from .dot_general import dot_general
 from .function_interface import _FunctionInterface
 from .ops_register import StableHloOpsRegistry, register_composite_op, register_stablehlo_op
 from .padding import pad_with_cast
 from .reductions import compute_reduction, compute_windowed_reduction, match_computation, match_simple_reduce_window
+from .scatter import scatter_single_index
+from .shape_utils import extract_dim_scalar, slice_shape_range, slice_shape_scalar
 from .sort_utils import match_sort
 from .state import (
     FunctionStateMapping,
@@ -189,6 +193,21 @@ def _normalize_module(module: ir.Module) -> None:
         context=module.context,
     )
     pm.run(module.operation)
+
+
+def _mlir_shape_to_known_dims(mlir_shape) -> tuple[int | None, ...]:
+    """Translate an MLIR ``ShapedType.shape`` into concrete ``int`` dims and ``None`` for dynamic sentinels."""
+    return tuple(None if dim == DYNAMIC_DIM_SENTINEL else int(dim) for dim in mlir_shape)
+
+
+def _scatter_update_shape_matches(actual_shape, expected_shape) -> bool:
+    """Permissive scatter update-shape check: concrete dims match exactly; any two MIL symbols match."""
+    if len(actual_shape) != len(expected_shape):
+        return False
+    return all(
+        is_symbolic(u) == is_symbolic(e) and (is_symbolic(u) or int(u) == int(e))
+        for u, e in zip(actual_shape, expected_shape)
+    )
 
 
 class StableHloConverter(metaclass=StableHloOpsRegistry):
@@ -582,200 +601,19 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
 
     @register_stablehlo_op
     def op_dot_general(self, context: TranslationContext, op: DotGeneralOp):
-        # Implements dot_general via transpose → reshape → single matmul → reshape.
-        # See https://github.com/openxla/stablehlo/blob/main/docs/spec.md#dot_general
-        #
-        # Handles both static and dynamic (symbolic) shapes in a single code
-        # path. For static shapes every reshape target is a known integer. For
-        # symbolic shapes we use -1 to let MIL infer one unknown dimension per
-        # reshape (MIL limitation: at most one -1 per reshape call).
-        lhs_rank = len(op.lhs.type.shape)
-        rhs_rank = len(op.rhs.type.shape)
         dot_dim_numbers = hlo.DotDimensionNumbers(op.dot_dimension_numbers)
-
-        lhs_contracting_dim = dot_dim_numbers.lhs_contracting_dimensions
-        rhs_contracting_dim = dot_dim_numbers.rhs_contracting_dimensions
-        lhs_batching_dim = dot_dim_numbers.lhs_batching_dimensions
-        rhs_batching_dim = dot_dim_numbers.rhs_batching_dimensions
-
         lhs = context[op.lhs.get_name()]
         rhs = context[op.rhs.get_name()]
-
-        lhs_result_dim = [d for d in range(lhs_rank) if d not in lhs_batching_dim + lhs_contracting_dim]
-        rhs_result_dim = [d for d in range(rhs_rank) if d not in rhs_batching_dim + rhs_contracting_dim]
-
-        # Transpose to [batch…, result…, contract…]
-        lhs_perm = lhs_batching_dim + lhs_result_dim + lhs_contracting_dim
-        rhs_perm = rhs_batching_dim + rhs_result_dim + rhs_contracting_dim
-        t_lhs = lhs if lhs_perm == list(range(lhs_rank)) else mb.transpose(x=lhs, perm=lhs_perm)
-        t_rhs = rhs if rhs_perm == list(range(rhs_rank)) else mb.transpose(x=rhs, perm=rhs_perm)
-
-        n_batch = len(lhs_batching_dim)
-        batch_shape = tuple(
-            lhs.shape[d] if is_symbolic(lhs.shape[d]) else int(lhs.shape[d])
-            for d in lhs_batching_dim
+        result = dot_general(
+            lhs,
+            rhs,
+            lhs_batching_dims=dot_dim_numbers.lhs_batching_dimensions,
+            rhs_batching_dims=dot_dim_numbers.rhs_batching_dimensions,
+            lhs_contracting_dims=dot_dim_numbers.lhs_contracting_dimensions,
+            rhs_contracting_dims=dot_dim_numbers.rhs_contracting_dimensions,
+            lhs_rank=len(op.lhs.type.shape),
+            rhs_rank=len(op.rhs.type.shape),
         )
-
-        # Compute products for the reshape, using -1 for symbolic dimensions
-        def _safe_product(dims):
-            if any(is_symbolic(d) for d in dims):
-                return -1
-            return int(reduce(lambda a, b: int(a) * int(b), dims, 1))
-
-        contracting_shapes = [lhs.shape[d] for d in lhs_contracting_dim]
-        contracted_count = _safe_product(contracting_shapes) if contracting_shapes else 1
-
-        lhs_result_shapes = [lhs.shape[d] for d in lhs_result_dim]
-        rhs_result_shapes = [rhs.shape[d] for d in rhs_result_dim]
-        lhs_result_count = _safe_product(lhs_result_shapes) if lhs_result_shapes else 1
-        rhs_result_count = _safe_product(rhs_result_shapes) if rhs_result_shapes else 1
-
-        def _slice_dim_1d(shape_var, axis):
-            return mb.slice_by_index(
-                x=shape_var,
-                begin=[axis],
-                end=[axis + 1],
-            )
-
-        # Reshape each operand to (batch…, M, K) / (batch…, N, K).
-        # When len(result_dims)==1 and len(contract_dims)==1 the tensor is
-        # already in the right layout and we can skip the reshape entirely,
-        # which avoids the two-unknown-dims problem when both are symbolic.
-        def _reshape_to_3d(tensor, result_count, result_dims, side_name):
-            if len(result_dims) == 1 and len(lhs_contracting_dim) == 1:
-                return tensor
-            rc = result_count if result_count != -1 else -1
-            cc = contracted_count if contracted_count != -1 else -1
-            if rc == -1 and cc == -1:
-                raise ValueError(
-                    f"dot_general: cannot reshape {side_name} — "
-                    f"both result-dim product and contracting-dim product are symbolic."
-                )
-            target = list(batch_shape) + [rc, cc]
-            n_unknown = sum(1 for d in target if is_symbolic(d) or d == -1)
-            if n_unknown <= 1:
-                mil_shape = [-1 if is_symbolic(d) else int(d) for d in target]
-                return mb.reshape(x=tensor, shape=mil_shape)
-
-            # Multiple symbolic dims: assemble the target shape dynamically from `tensor`'s
-            # runtime shape (batch dims sit at axes 0..n_batch-1 after the transpose above).
-            tensor_shape = mb.shape(x=tensor)
-            parts = []
-            if n_batch > 0:
-                parts.append(
-                    mb.slice_by_index(
-                        x=tensor_shape,
-                        begin=[0],
-                        end=[n_batch],
-                    )
-                )
-            if rc == -1 and len(result_dims) == 1:
-                parts.append(_slice_dim_1d(tensor_shape, n_batch))
-            else:
-                parts.append(np.array([rc], dtype=np.int32))
-            if cc == -1 and len(lhs_contracting_dim) == 1:
-                parts.append(_slice_dim_1d(tensor_shape, n_batch + len(result_dims)))
-            else:
-                parts.append(np.array([cc], dtype=np.int32))
-            return mb.reshape(x=tensor, shape=mb.concat(values=parts, axis=0))
-
-        final_shape = list(batch_shape)
-        final_shape += [int(d) if not is_symbolic(d) else d for d in lhs_result_shapes]
-        final_shape += [int(d) if not is_symbolic(d) else d for d in rhs_result_shapes]
-        n_final_sym = sum(1 for d in final_shape if is_symbolic(d))
-
-        # When the final shape has >1 symbolic dim, a dynamic-shape `reshape` fails
-        # to execute under Core ML's Espresso CPU backend (e.g. virtualized macOS
-        # runners). When contracting has 1 dim and rhs result dims are static, keep
-        # lhs's result dims unflattened through `matmul` and split the trailing
-        # static rhs result dims with `split` + `stack` instead of dynamic reshape.
-        can_keep_lhs_unflattened = (
-            n_final_sym > 1
-            and len(lhs_contracting_dim) == 1
-            and len(lhs_result_dim) >= 1
-            and len(rhs_result_dim) >= 1
-            and len(final_shape) <= 5
-            and not any(is_symbolic(d) for d in rhs_result_shapes)
-            and (
-                len(rhs_result_dim) == 1
-                or int(reduce(lambda a, b: int(a) * int(b), rhs_result_shapes[:-1], 1)) <= 64
-            )
-            and (
-                n_batch == 0
-                or sum(1 for d in batch_shape if is_symbolic(d)) + (1 if contracted_count == -1 else 0) <= 1
-            )
-        )
-
-        if can_keep_lhs_unflattened:
-            c_lhs = t_lhs
-            c_rhs = _reshape_to_3d(t_rhs, rhs_result_count, rhs_result_dim, "rhs")
-            if n_batch > 0 and len(lhs_result_dim) > 1:
-                c_rhs = mb.expand_dims(
-                    x=c_rhs,
-                    axes=list(range(n_batch, n_batch + len(lhs_result_dim) - 1)),
-                )
-            result = mb.matmul(x=c_lhs, y=c_rhs, transpose_y=True)
-            for dim_size in rhs_result_shapes[:-1]:
-                dim_int = int(dim_size)
-                if dim_int == 1:
-                    result = mb.expand_dims(x=result, axes=[-2])
-                else:
-                    parts = mb.split(x=result, num_splits=dim_int, axis=-1)
-                    result = mb.stack(values=parts, axis=-2)
-            context.add_result(op.result, result)
-            return
-
-        c_lhs = _reshape_to_3d(t_lhs, lhs_result_count, lhs_result_dim, "lhs")
-        c_rhs = _reshape_to_3d(t_rhs, rhs_result_count, rhs_result_dim, "rhs")
-
-        # (batch…, M, K) × (batch…, N, K)^T → (batch…, M, N)
-        result = mb.matmul(x=c_lhs, y=c_rhs, transpose_y=True)
-
-        # Squeeze fake dims when a side has no result dims
-        if len(lhs_result_dim) == 0 and len(rhs_result_dim) == 0:
-            if batch_shape:
-                result = mb.squeeze(x=result, axes=[-2, -1])
-            else:
-                result = mb.reshape(x=result, shape=(1,))
-        elif len(lhs_result_dim) == 0:
-            result = mb.squeeze(x=result, axes=[n_batch])
-        elif len(rhs_result_dim) == 0:
-            result = mb.squeeze(x=result, axes=[-1])
-
-        # Reshape from (batch…, M, N) back to (batch…, L1, …, Ln, R1, …, Rm).
-        # Only needed when at least one side flattened >1 result dimensions.
-        if len(lhs_result_dim) > 1 or len(rhs_result_dim) > 1:
-            if n_final_sym == 0:
-                if list(result.shape) != final_shape:
-                    result = mb.reshape(x=result, shape=final_shape)
-            elif n_final_sym == 1:
-                mil_shape = [int(d) if not is_symbolic(d) else -1 for d in final_shape]
-                result = mb.reshape(x=result, shape=mil_shape)
-            else:
-                # Multiple symbolic dims: assemble the target shape dynamically from
-                # `t_lhs` (batch + lhs result dims) and `t_rhs` (rhs result dims).
-                parts = []
-                lhs_shape_var = mb.shape(x=t_lhs)
-                if n_batch + len(lhs_result_dim) > 0:
-                    parts.append(
-                        mb.slice_by_index(
-                            x=lhs_shape_var,
-                            begin=[0],
-                            end=[n_batch + len(lhs_result_dim)],
-                        )
-                    )
-                if len(rhs_result_dim) > 0:
-                    rhs_shape_var = mb.shape(x=t_rhs)
-                    parts.append(
-                        mb.slice_by_index(
-                            x=rhs_shape_var,
-                            begin=[n_batch],
-                            end=[n_batch + len(rhs_result_dim)],
-                        )
-                    )
-                dynamic_final_shape = parts[0] if len(parts) == 1 else mb.concat(values=parts, axis=0)
-                result = mb.reshape(x=result, shape=dynamic_final_shape)
-
         context.add_result(op.result, result)
 
     @register_stablehlo_op
@@ -939,234 +777,6 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         context.add_result(op.result, x)
 
     @staticmethod
-    def _extract_dim_scalar(shape_var, axis: int):
-        """Extract element ``axis`` of a 1D shape tensor as a scalar int32 Var.
-
-        Unwraps ``concat(axis=0)`` and single-element ``reshape`` chains so
-        dead ``concat`` ops on int32 shape vectors are eliminated before runtime.
-        """
-        var = shape_var
-        idx = axis
-        while var.op is not None and var.op.op_type == "concat":
-            axis_val = var.op.axis.val
-            if axis_val is None or int(axis_val) != 0 or var.op.interleave.val:
-                break
-            offset = 0
-            matched = None
-            for part in var.op.values:
-                if part.rank != 1 or is_symbolic(part.shape[0]):
-                    matched = None
-                    break
-                length = int(part.shape[0])
-                if offset <= idx < offset + length:
-                    matched = (part, idx - offset)
-                    break
-                offset += length
-            if matched is None:
-                break
-            var, idx = matched
-        while (
-            idx == 0
-            and var.rank == 1
-            and not is_symbolic(var.shape[0])
-            and int(var.shape[0]) == 1
-            and var.op is not None
-            and var.op.op_type == "reshape"
-        ):
-            src = var.op.x
-            if src.rank == 0:
-                return src
-            if src.rank == 1 and not is_symbolic(src.shape[0]) and int(src.shape[0]) == 1:
-                var = src
-            else:
-                break
-        return mb.slice_by_index(
-            x=var,
-            begin=[idx],
-            end=[idx + 1],
-            squeeze_mask=[True],
-        )
-
-    @staticmethod
-    def _trace_dim_source(dim_var):
-        """Trace a scalar dim Var back to ``(source_tensor, source_axis)`` if it came from ``shape(x)[axis]``."""
-        var = dim_var
-        while var.op is not None and var.op.op_type == "cast":
-            var = var.op.x
-        if var.op is not None and var.op.op_type == "slice_by_index":
-            src = var.op.x
-            begin = var.op.begin.val
-            begin_mask = var.op.begin_mask.val if var.op.begin_mask is not None else None
-            if (
-                src.op is not None
-                and src.op.op_type == "shape"
-                and begin is not None
-                and len(begin) == 1
-                and int(begin[0]) >= 0
-                and (begin_mask is None or not begin_mask[0])
-            ):
-                return (src.op.x, int(begin[0]))
-        return None
-
-    @classmethod
-    def _find_fill_like_reference(cls, output_shape, target_shape):
-        """Build a MIL tensor with exact ``output_shape`` derived from graph inputs for ``mb.fill_like``.
-
-        Returns ``None`` if dynamic dims cannot be traced to a single source tensor.
-        Using ``fill_like(ref_tensor=...)`` instead of ``fill(shape=target_shape)`` or
-        ``range_1d`` avoids Espresso dynamic execution failures (both dynamic ``fill``
-        and 2-way broadcasts against ``range_1d``-derived tensors fail at runtime on
-        virtualized macOS CPU runners).
-        """
-        rank = len(output_shape)
-        dynamic_sources = {}
-        for axis, out_dim in enumerate(output_shape):
-            if not isinstance(out_dim, int) or out_dim == DYNAMIC_DIM_SENTINEL:
-                dim_scalar = cls._extract_dim_scalar(target_shape, axis)
-                src = cls._trace_dim_source(dim_scalar)
-                if src is None:
-                    return None
-                dynamic_sources[axis] = src
-
-        if not dynamic_sources:
-            return None
-
-        src_tensors = {src for src, _ in dynamic_sources.values()}
-        if len(src_tensors) != 1:
-            return None
-        ref = next(iter(src_tensors))
-
-        # Fast path: `ref` already has the exact target shape.
-        if ref.rank == rank and all(
-            (axis in dynamic_sources and dynamic_sources[axis][1] == axis)
-            or (
-                axis not in dynamic_sources
-                and not is_symbolic(ref.shape[axis])
-                and int(ref.shape[axis]) == int(output_shape[axis])
-            )
-            for axis in range(rank)
-        ):
-            return ref
-
-        # General single-source path: slice unused axes of `ref` to size 1, reorder the
-        # dynamic axes to match `output_shape`, insert unit dims, and tile static dims > 1.
-        src_axes = [dynamic_sources[a][1] for a in sorted(dynamic_sources)]
-        if len(set(src_axes)) != len(src_axes):
-            return None
-        used_src_axes = set(src_axes)
-        if len(used_src_axes) < ref.rank:
-            end = [0 if a in used_src_axes else 1 for a in range(ref.rank)]
-            end_mask = [a in used_src_axes for a in range(ref.rank)]
-            ref = mb.slice_by_index(
-                x=ref,
-                begin=[0] * ref.rank,
-                end=end,
-                end_mask=end_mask,
-            )
-            squeeze_axes = [a for a in range(ref.rank) if a not in used_src_axes]
-            if squeeze_axes:
-                ref = mb.squeeze(x=ref, axes=squeeze_axes)
-        sorted_src_axes = sorted(used_src_axes)
-        perm = [sorted_src_axes.index(a) for a in src_axes]
-        if perm != list(range(len(perm))):
-            ref = mb.transpose(x=ref, perm=perm)
-        static_positions = [a for a in range(rank) if a not in dynamic_sources]
-        if static_positions:
-            ref = mb.expand_dims(x=ref, axes=static_positions)
-        reps = [
-            int(output_shape[a]) if (a not in dynamic_sources and int(output_shape[a]) > 1) else 1
-            for a in range(rank)
-        ]
-        if any(r > 1 for r in reps):
-            ref = mb.tile(x=ref, reps=reps)
-        return ref
-
-    @classmethod
-    def _materialize_broadcast(
-        cls,
-        x,
-        output_shape,
-        target_shape,
-        *,
-        consumers_broadcast: bool = False,
-        consumers_strip_tile: bool = False,
-    ):
-        """Materialize size-1 broadcasts in ``x`` to match ``output_shape``.
-
-        - Static-only tensors (or broadcasts whose consumers let
-          ``remove_broadcast_tiles`` strip the tile) use ``mb.tile`` for static dims > 1.
-        - Otherwise, prefer ``mb.fill_like(ref_tensor=...)`` when ``target_shape`` traces
-          to an existing graph tensor so the broadcast is a 1-way ``add``/``logical_or``
-          against a tensor carrying the full dynamic shape (matching ``broadcast_select_operands``).
-        - If no single reference tensor exists, fall back to per-axis zero tensors
-          (static zeros for static dims, ``range_1d`` zeros for dynamic dims), casting
-          ``bool`` through ``int32`` because E5RT fails on ``logical_or`` broadcasting
-          of ``range_1d``-derived ``bool`` tensors.
-        - When ``consumers_broadcast`` is True, dynamic broadcasts are left for MIL
-          auto-broadcast (or ``broadcast_select_operands``) on the consumer.
-        """
-        rank = len(output_shape)
-        static_axes = []
-        dynamic_axes = []
-        for axis, (in_dim, out_dim) in enumerate(zip(x.shape, output_shape)):
-            if is_symbolic(in_dim) or int(in_dim) != 1:
-                continue
-            if not isinstance(out_dim, int) or out_dim == DYNAMIC_DIM_SENTINEL:
-                dynamic_axes.append(axis)
-            elif out_dim > 1:
-                static_axes.append((axis, int(out_dim)))
-
-        if static_axes and (not any_symbolic(x.shape) or consumers_strip_tile):
-            reps = [1] * rank
-            for axis, out_dim in static_axes:
-                reps[axis] = out_dim
-            x = mb.tile(x=x, reps=reps)
-            static_axes = []
-
-        if consumers_broadcast:
-            dynamic_axes = []
-
-        if not static_axes and not dynamic_axes:
-            return x
-
-        orig_dtype = x.dtype
-        ref_tensor = cls._find_fill_like_reference(output_shape, target_shape)
-        if ref_tensor is not None:
-            fill_dtype = types.int32 if (types.is_int(orig_dtype) and orig_dtype != types.int32) else orig_dtype
-            zeros = mb.fill_like(
-                ref_tensor=ref_tensor,
-                value=types.nptype_from_builtin(fill_dtype)(0),
-            )
-            if fill_dtype != orig_dtype:
-                zeros = mb.cast(x=zeros, dtype=dtype_str(orig_dtype))
-            return mb.logical_or(x=x, y=zeros) if types.is_bool(orig_dtype) else mb.add(x=x, y=zeros)
-
-        cast_bool = types.is_bool(orig_dtype)
-        work_dtype = types.int32 if cast_bool else orig_dtype
-        if cast_bool:
-            x = mb.cast(x=x, dtype="int32")
-
-        for axis, out_dim in static_axes:
-            zero_shape = [1] * rank
-            zero_shape[axis] = out_dim
-            zeros_static = np.zeros(zero_shape, dtype=types.nptype_from_builtin(work_dtype))
-            x = mb.add(x=x, y=zeros_static)
-
-        for axis in dynamic_axes:
-            dim_size = cls._extract_dim_scalar(target_shape, axis)
-            r = mb.range_1d(start=np.int32(0), end=dim_size, step=np.int32(1))
-            zeros_1d = mb.mul(x=r, y=np.int32(0))
-            if work_dtype != types.int32:
-                zeros_1d = mb.cast(x=zeros_1d, dtype=dtype_str(work_dtype))
-            axes_to_add = [d for d in range(rank) if d != axis]
-            zeros_nd = mb.expand_dims(x=zeros_1d, axes=axes_to_add) if axes_to_add else zeros_1d
-            x = mb.add(x=x, y=zeros_nd)
-
-        if cast_bool:
-            x = mb.cast(x=x, dtype="bool")
-        return x
-
-    @staticmethod
     def _consumers_auto_broadcast(op, *, include_select: bool = True) -> bool:
         """True if every StableHLO consumer of ``op.result`` broadcasts it implicitly in MIL.
 
@@ -1217,16 +827,11 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         """Broadcast with a runtime-determined output shape."""
         x = context[op.operand.get_name()]
         broadcast_dims = [int(d) for d in op.broadcast_dimensions]
-        output_rank = len(op.result.type.shape)
-        output_shape = op.result.type.shape
-
-        def _is_dynamic(dim):
-            return not isinstance(dim, int) or dim == DYNAMIC_DIM_SENTINEL
+        known_output_shape = _mlir_shape_to_known_dims(op.result.type.shape)
+        output_rank = len(known_output_shape)
 
         is_scalar_input = len(x.shape) == 0 or (len(x.shape) == 1 and x.shape[0] == 1)
-        has_dynamic_broadcast = is_scalar_input and any(
-            _is_dynamic(d) for d in output_shape
-        )
+        has_dynamic_broadcast = is_scalar_input and any(d is None for d in known_output_shape)
         consumers_broadcast = self._consumers_auto_broadcast(op)
         consumers_strip_tile = consumers_broadcast and self._consumers_auto_broadcast(
             op, include_select=False
@@ -1253,11 +858,11 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
             if axes_to_add:
                 x = mb.expand_dims(x=x, axes=axes_to_add)
 
-        if len(x.shape) == len(output_shape):
+        if len(x.shape) == output_rank:
             target_shape = context[op.output_dimensions.get_name()]
-            x = self._materialize_broadcast(
+            x = materialize_broadcast(
                 x,
-                output_shape,
+                known_output_shape,
                 target_shape,
                 consumers_broadcast=consumers_broadcast,
                 consumers_strip_tile=consumers_strip_tile,
@@ -1786,13 +1391,7 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         """Extract a single dimension's runtime size as a scalar i32 tensor."""
         x = context[op.operand.get_name()]
         dim = int(op.dimension)
-        shape_tensor = mb.shape(x=x)
-        dim_size = mb.slice_by_index(
-            x=shape_tensor,
-            begin=[dim],
-            end=[dim + 1],
-            squeeze_mask=[True],
-        )
+        dim_size = slice_shape_scalar(mb.shape(x=x), dim)
         dim_size = mb.cast(x=dim_size, dtype="int32")
         context.add_result(op.result, dim_size)
 
@@ -1801,7 +1400,8 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         """Iota with a runtime-determined output shape."""
         output_shape = context[op.output_shape.get_name()]
         iota_dim = int(op.iota_dimension)
-        output_rank = len(op.result.type.shape)
+        known_output_shape = _mlir_shape_to_known_dims(op.result.type.shape)
+        output_rank = len(known_output_shape)
         element_type = op.result.type.element_type
         if isinstance(element_type, ir.IntegerType) and element_type.width == 64:
             # No 64-bit integer tensors in MIL; keep emitting int32 as before.
@@ -1812,7 +1412,7 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         if output_rank == 1 and iota_dim == 0:
             dim_size = mb.squeeze(x=output_shape)
         else:
-            dim_size = self._extract_dim_scalar(output_shape, iota_dim)
+            dim_size = extract_dim_scalar(output_shape, iota_dim)
 
         result = mb.range_1d(
             start=np.int32(0),
@@ -1825,7 +1425,7 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         if output_rank > 1:
             axes_to_add = [d for d in range(output_rank) if d != iota_dim]
             result = mb.expand_dims(x=result, axes=axes_to_add)
-            result = self._materialize_broadcast(result, op.result.type.shape, output_shape)
+            result = materialize_broadcast(result, known_output_shape, output_shape)
 
         context.add_result(op.result, result)
 
@@ -1988,13 +1588,7 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         # [sic] via
         #     https://apple.github.io/coremltools/source/coremltools.converters.mil.mil.ops.defs.html#coremltools.converters.mil.mil.ops.defs.iOS15.scatter_gather.scatter_nd
         expected_update_shape = scatter_indices.shape[:-1] + operand.shape[scatter_indices.shape[-1]:]
-        if scatter_indices.shape != (1,) and (
-            len(updates.shape) != len(expected_update_shape)
-            or any(
-                (is_symbolic(u) != is_symbolic(e)) or (not is_symbolic(u) and int(u) != int(e))
-                for u, e in zip(updates.shape, expected_update_shape)
-            )
-        ):
+        if scatter_indices.shape != (1,) and not _scatter_update_shape_matches(updates.shape, expected_update_shape):
             raise ValueError("Scatter windows that only partially fill dimensions are not supported!")
 
         # this can be done pre-emptively because of the constraint on scatter windows
@@ -2009,12 +1603,7 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
 
         bound_dims = operand.shape[:len(dim_mapping)]
         if any(is_symbolic(d) for d in bound_dims):
-            operand_shape = mb.shape(x=operand)
-            upper_bound = mb.slice_by_index(
-                x=operand_shape,
-                begin=[0],
-                end=[len(dim_mapping)],
-            )
+            upper_bound = slice_shape_range(mb.shape(x=operand), 0, len(dim_mapping))
             if scatter_indices.dtype != types.int32:
                 upper_bound = mb.cast(x=upper_bound, dtype=dtype_str(scatter_indices.dtype))
             if scatter_indices_rank > 1:
@@ -2046,170 +1635,7 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         # It supports updating a window that is a subset of the dimension (partial update),
         # which `scatter_nd` does not support (it only supports full slice updates).
         if reduction.rank == 0:
-            assert scatter_indices.shape == (1,), \
-                    f"unexpected input shape for scatter indices of {scatter_indices.shape}"
-            if updates.rank == operand.rank - 1:
-                updates = mb.expand_dims(x=updates, axes=[0])
-            assert updates.rank == operand.rank
-
-            if (
-                not is_symbolic(operand.shape[0])
-                and not is_symbolic(updates.shape[0])
-                and int(updates.shape[0]) > int(operand.shape[0])
-            ):
-                # Window can never fit inside axis 0; StableHLO scatter drops OOB windows.
-                context.add_result(op.results[0], operand)
-                return
-
-            # The index to update
-            update_index = scatter_indices
-            op_shape_var = mb.shape(x=operand) if is_symbolic(operand.shape[0]) else None
-
-            # Helper to construct indices along axis 0, padded with zeros for trailing axes.
-            def axis0_indices(bound):
-                if operand.rank <= 1:
-                    return bound
-                return mb.concat(values=(bound, np.zeros(operand.rank - 1, dtype=np.int32)), axis=0)
-
-            if is_symbolic(updates.shape[0]):
-                update_window_size = mb.slice_by_index(
-                    x=mb.shape(x=updates),
-                    begin=[0],
-                    end=[1],
-                )
-            else:
-                update_window_size = np.int32(updates.shape[0])
-            if is_symbolic(operand.shape[0]):
-                operand_dim0 = mb.slice_by_index(
-                    x=op_shape_var,
-                    begin=[0],
-                    end=[1],
-                )
-            else:
-                operand_dim0 = np.int32(operand.shape[0])
-
-            # Out-of-bounds windows are skipped (StableHLO/XLA scatter semantics). Clamp
-            # the slice start into [0, dim0 - window] so every runtime slice/index stays
-            # in bounds, and guard the update with scalar `is_valid_index`.
-            max_start = mb.maximum(x=mb.sub(x=operand_dim0, y=update_window_size), y=np.int32(0))
-            start_index = mb.minimum(x=mb.maximum(x=update_index, y=np.int32(0)), y=max_start)
-            window_fits = mb.squeeze(
-                x=mb.less_equal(x=mb.add(x=update_index, y=update_window_size), y=operand_dim0),
-                axes=[0],
-            )
-            is_valid_index = mb.logical_and(x=reduction, y=window_fits)
-
-            is_full_axis0 = (
-                not is_symbolic(operand.shape[0])
-                and not is_symbolic(updates.shape[0])
-                and int(operand.shape[0]) == int(updates.shape[0])
-            )
-            is_single_row_full_slice = (
-                not is_symbolic(updates.shape[0])
-                and int(updates.shape[0]) == 1
-                and all(
-                    (u == o) if (is_symbolic(u) and is_symbolic(o))
-                    else (not is_symbolic(u) and not is_symbolic(o) and int(u) == int(o))
-                    for u, o in zip(updates.shape[1:], operand.shape[1:])
-                )
-            )
-
-            if is_full_axis0:
-                # The window covers all of axis 0.
-                result = mb.select(
-                    cond=is_valid_index,
-                    a=mil_binary_op(x=operand, y=updates),
-                    b=operand,
-                )
-            elif is_single_row_full_slice:
-                # Single-row full-slice update: read the clamped row, apply the update
-                # conditionally (keeping the select on the static-axis0 window rather
-                # than a symbolic operand), and write back via `scatter_nd` with a
-                # static (1, 1) in-bounds index so OOB writes back the unchanged row.
-                if types.is_float(operand.dtype):
-                    current_value_slice = mb.gather(x=operand, indices=start_index, axis=0)
-                else:
-                    update_shape = (
-                        mb.shape(x=updates)
-                        if any_symbolic(updates.shape)
-                        else np.array([int(d) for d in updates.shape], dtype=np.int32)
-                    )
-                    current_value_slice = mb.slice_by_size(
-                        x=operand,
-                        begin=axis0_indices(start_index),
-                        size=update_shape,
-                    )
-                new_value_slice = mil_binary_op(x=current_value_slice, y=updates)
-                effective_update = mb.select(
-                    cond=is_valid_index,
-                    a=new_value_slice,
-                    b=current_value_slice,
-                )
-                result = mb.scatter_nd(
-                    data=operand,
-                    indices=mb.expand_dims(x=start_index, axes=[1]),
-                    updates=effective_update,
-                    mode="update",
-                )
-            elif not any_symbolic(operand.shape):
-                # Multi-row window on a static operand: stitch before/window/after.
-                end_index = mb.add(x=start_index, y=update_window_size)
-                trailing_end_mask = [False] + [True] * (operand.rank - 1)
-                before = mb.slice_by_index(
-                    x=operand,
-                    begin=(0,) * operand.rank,
-                    end=axis0_indices(start_index),
-                    end_mask=trailing_end_mask,
-                )
-                after = mb.slice_by_index(
-                    x=operand,
-                    begin=axis0_indices(end_index),
-                    end=(0,) * operand.rank,
-                    end_mask=[True] * operand.rank,
-                )
-                current_value_slice = mb.slice_by_index(
-                    x=operand,
-                    begin=axis0_indices(start_index),
-                    end=axis0_indices(end_index),
-                    end_mask=trailing_end_mask,
-                )
-                new_value_slice = mil_binary_op(x=current_value_slice, y=updates)
-                result_if_valid = mb.concat(values=(before, new_value_slice, after), axis=0)
-                result_if_valid = mb.reshape(
-                    x=result_if_valid,
-                    shape=np.array(operand.shape, dtype=np.int32),
-                )
-                result = mb.select(
-                    cond=is_valid_index,
-                    a=result_if_valid,
-                    b=operand,
-                )
-            else:
-                # Multi-row window on a symbolic operand: slice/select/slice_update.
-                begin_indices = axis0_indices(start_index)
-                update_shape = (
-                    mb.shape(x=updates)
-                    if any_symbolic(updates.shape)
-                    else np.array([int(d) for d in updates.shape], dtype=np.int32)
-                )
-                end_indices = mb.add(x=begin_indices, y=update_shape)
-                current_value_slice = mb.slice_by_size(
-                    x=operand,
-                    begin=begin_indices,
-                    size=update_shape,
-                )
-                new_value_slice = mil_binary_op(x=current_value_slice, y=updates)
-                effective_update = mb.select(
-                    cond=is_valid_index,
-                    a=new_value_slice,
-                    b=current_value_slice,
-                )
-                result = mb.slice_update(
-                    x=operand,
-                    update=effective_update,
-                    begin=begin_indices,
-                    end=end_indices,
-                )
+            result = scatter_single_index(operand, scatter_indices, updates, reduction, mil_binary_op)
         else:
             where = mb.non_zero(x=reduction)
             scatter_indices = mb.gather_nd(x=scatter_indices, indices=where)

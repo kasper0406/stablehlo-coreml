@@ -2,9 +2,10 @@ import numpy as np
 from coremltools import _logger as logger
 from coremltools.converters.mil.mil import Builder as mb
 from coremltools.converters.mil.mil import types
-from coremltools.converters.mil.mil.types.symbolic import is_symbolic
+from coremltools.converters.mil.mil.types.symbolic import any_symbolic, is_symbolic
 from jaxlib.mlir.dialects.stablehlo import AddOp, AndOp, DivOp, MaxOp, MinOp, MulOp, OrOp, ReturnOp, SubtractOp
 
+from .shape_utils import slice_shape_scalar
 from .translation_context import TranslationContext
 from .utils import dtype_str, get_numpy_type, index_by_slices, iterate_indexes_in_shapes, update_tensor_by_slice, zero_tensor
 
@@ -223,12 +224,12 @@ def compute_reduction(converter, context: TranslationContext, inputs, dimensions
     logger.warning("Falling back to while-loop implementation for reduction. This may be slower than expected!")
 
     input_rank = len(inputs[0].shape)
-    input_shape_var = mb.shape(x=inputs[0]) if any(is_symbolic(d) for d in inputs[0].shape) else None
+    input_shape_var = mb.shape(x=inputs[0]) if any_symbolic(inputs[0].shape) else None
 
     def _dim_extent(dim):
         size = inputs[0].shape[dim]
         if is_symbolic(size):
-            return mb.slice_by_index(x=input_shape_var, begin=[dim], end=[dim + 1], squeeze_mask=[True])
+            return slice_shape_scalar(input_shape_var, dim)
         return int(size)
 
     # Notice for the loops we treat both `reduce_shape` and `result_shape` as being

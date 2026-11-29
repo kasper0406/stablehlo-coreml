@@ -11,12 +11,15 @@ import numpy as np
 import pytest
 from coremltools.converters.mil._deployment_compatibility import AvailableTarget
 from coremltools.converters.mil.mil import Builder as mb
-from coremltools.converters.mil.mil import Function, types
+from coremltools.converters.mil.mil import Function, get_new_symbol, types
 from jax import export
 from jax._src.interpreters import mlir as jax_mlir
 from jax._src.lib.mlir import ir
 
+from stablehlo_coreml.broadcast import materialize_broadcast
 from stablehlo_coreml.converter import convert
+from stablehlo_coreml.dot_general import dot_general
+from stablehlo_coreml.shape_utils import extract_dim_scalar, slice_shape_scalar
 from stablehlo_coreml.translation_context import DYNAMIC_DIM_SENTINEL, TranslationContext
 from tests.utils import get_model_instruction_types, run_and_compare_specific_input, run_and_compare_symbolic
 
@@ -837,3 +840,75 @@ def test_symbolic_argmax_over_symbolic_axis():
         (rng.standard_normal((6, 4)).astype(np.float32),),
     ]
     run_and_compare_symbolic(f, specs, test_shapes)
+
+
+# ---------------------------------------------------------------------------
+# Direct unit contracts for extracted MIL helpers
+# ---------------------------------------------------------------------------
+
+def test_extract_dim_scalar_peels_concat_and_reshape():
+    """extract_dim_scalar unwraps concat/reshape chains; slice_shape_scalar emits a raw slice."""
+    n = get_new_symbol()
+    with Function(
+        {"x": mb.placeholder(shape=(n, 4), dtype=types.fp32)},
+        opset_version=AvailableTarget.iOS18,
+    ) as func:
+        x_shape = mb.shape(x=func.inputs["x"])
+        dim0_scalar = slice_shape_scalar(x_shape, 0)
+        dim0_vec = mb.reshape(x=dim0_scalar, shape=(1,))
+        target_shape = mb.concat(values=[dim0_vec, np.array([4], dtype=np.int32)], axis=0)
+
+        peeled = extract_dim_scalar(target_shape, 0)
+        assert peeled is dim0_scalar
+
+        raw = slice_shape_scalar(target_shape, 0)
+        assert raw.op.op_type == "slice_by_index"
+        assert raw.op.x is target_shape
+
+
+def test_materialize_broadcast_bool_per_axis_fallback():
+    """When dynamic dims come from distinct tensors, bool broadcasts fall back via int32 + range_1d."""
+    n, m = get_new_symbol(), get_new_symbol()
+    with Function(
+        {
+            "a": mb.placeholder(shape=(n,), dtype=types.fp32),
+            "b": mb.placeholder(shape=(m,), dtype=types.fp32),
+            "flag": mb.placeholder(shape=(1, 1), dtype=types.bool),
+        },
+        opset_version=AvailableTarget.iOS18,
+    ) as func:
+        dim_n = mb.reshape(x=slice_shape_scalar(mb.shape(x=func.inputs["a"]), 0), shape=(1,))
+        dim_m = mb.reshape(x=slice_shape_scalar(mb.shape(x=func.inputs["b"]), 0), shape=(1,))
+        target_shape = mb.concat(values=[dim_n, dim_m], axis=0)
+
+        result = materialize_broadcast(func.inputs["flag"], (None, None), target_shape)
+        func.set_outputs([result])
+
+        op_types = [op.op_type for op in func.operations]
+        assert "fill_like" not in op_types
+        assert op_types.count("range_1d") == 2
+        assert result.dtype == types.bool
+        assert result.op.op_type == "cast"
+
+
+def test_dot_general_both_products_symbolic_raises():
+    """Reshaping an operand whose result and contracting products are both symbolic must fail clearly."""
+    n, k = get_new_symbol(), get_new_symbol()
+    with Function(
+        {
+            "lhs": mb.placeholder(shape=(n, 2, k, 3), dtype=types.fp32),
+            "rhs": mb.placeholder(shape=(k, 3, 4), dtype=types.fp32),
+        },
+        opset_version=AvailableTarget.iOS18,
+    ) as func:
+        lhs = func.inputs["lhs"]
+        rhs = func.inputs["rhs"]
+        with pytest.raises(ValueError, match="both result-dim product and contracting-dim product are symbolic"):
+            dot_general(
+                lhs,
+                rhs,
+                lhs_batching_dims=[],
+                rhs_batching_dims=[],
+                lhs_contracting_dims=[2, 3],
+                rhs_contracting_dims=[0, 1],
+            )
