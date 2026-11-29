@@ -23,6 +23,8 @@ from coremltools.converters.mil.mil.passes.graph_pass import AbstractGraphPass
 from coremltools.converters.mil.mil.passes.helper import block_context_manager
 from coremltools.converters.mil.mil.types.symbolic import is_symbolic
 
+from ..shape_utils import dims_equal as dims_equal
+
 # Upper bound on the number of scaling/negation ops `peel_to_scaled_input` walks
 # back over. The converter emits at most two or three; the bound just keeps the
 # search finite for hand-written graphs.
@@ -72,21 +74,6 @@ def uniform_const_operand(op):
     if y_val is not None and x_val is None:
         return y_val, x
     return None
-
-
-def dims_equal(a, b) -> bool:
-    """Structural equality of two shape dimensions, symbolic-aware.
-
-    A symbolic dimension is only equal to the very same symbol; a symbolic
-    dimension is never considered equal to a concrete one (it might happen to
-    take that value at runtime, but we cannot prove it).
-    """
-    a_symbolic, b_symbolic = is_symbolic(a), is_symbolic(b)
-    if a_symbolic != b_symbolic:
-        return False
-    if a_symbolic:
-        return bool(a == b)
-    return int(a) == int(b)
 
 
 def shapes_equal(a, b) -> bool:
