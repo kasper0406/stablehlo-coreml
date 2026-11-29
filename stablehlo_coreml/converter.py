@@ -210,6 +210,23 @@ def _scatter_update_shape_matches(actual_shape, expected_shape) -> bool:
     )
 
 
+def _stable_log1p(w, one):
+    """Compute ``log(1 + w)`` accurately for small ``w`` using Kahan's formula.
+
+    MIL has no native ``log1p`` op. When ``z = 1 + w`` rounds to ``1``
+    (``|w| < eps/2``), ``log(1 + w) == w`` to full precision; otherwise
+    ``log(z) * (w / (z - 1))`` cancels the rounding error in ``1 + w``.
+    """
+    z = mb.add(x=one, y=w)
+    z_eq_one = mb.equal(x=z, y=one)
+    denom = mb.select(cond=z_eq_one, a=one, b=mb.sub(x=z, y=one))
+    return mb.select(
+        cond=z_eq_one,
+        a=w,
+        b=mb.mul(x=mb.log(x=z), y=mb.real_div(x=w, y=denom)),
+    )
+
+
 class StableHloConverter(metaclass=StableHloOpsRegistry):
 
     def __init__(
@@ -369,25 +386,88 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
     @register_composite_op("chlo.atanh")
     def _op_composite_chlo_atanh(self, context: TranslationContext, op: CompositeOp):
         x = context[op.inputs[0].get_name()]
-        # atanh(x) = 0.5 * log((1 + x) / (1 - x))
-        ratio = mb.real_div(x=mb.add(x=1.0, y=x), y=mb.sub(x=1.0, y=x))
-        context.add_result(op.results[0], mb.mul(x=0.5, y=mb.log(x=ratio)))
+        # atanh(x) = 0.5 * log((1 + x) / (1 - x)) loses all precision for small
+        # |x| (the ratio rounds to 1), so for |x| < 0.5 use the equivalent
+        #   atanh(x) = 0.5 * log1p(2x / (1 - x))
+        # where 2x / (1 - x) lies in (-2/3, 2) and log1p stays finite.
+        np_dtype = get_numpy_type(x)
+        one = np_dtype(1.0)
+        half = np_dtype(0.5)
+        two = np_dtype(2.0)
+        ratio = mb.real_div(x=mb.add(x=one, y=x), y=mb.sub(x=one, y=x))
+        large = mb.log(x=ratio)
+
+        is_small = mb.less(x=mb.abs(x=x), y=half)
+        x_small = mb.select(cond=is_small, a=x, b=np_dtype(0.0))
+        w = mb.real_div(x=mb.mul(x=two, y=x_small), y=mb.sub(x=one, y=x_small))
+        small = _stable_log1p(w, one)
+
+        result = mb.mul(x=half, y=mb.select(cond=is_small, a=small, b=large))
+        context.add_result(op.results[0], result)
 
     @register_composite_op("chlo.asinh")
     def _op_composite_chlo_asinh(self, context: TranslationContext, op: CompositeOp):
         x = context[op.inputs[0].get_name()]
-        # asinh(x) = log(x + sqrt(x^2 + 1))
-        x_sq = mb.mul(x=x, y=x)
-        x_sq_plus_1 = mb.add(x=x_sq, y=1.0)
-        context.add_result(op.results[0], mb.log(x=mb.add(x=x, y=mb.sqrt(x=x_sq_plus_1))))
+        # Stable form avoiding x^2 overflow (|x| > 256 in fp16, > 1.8e19 in fp32)
+        # and negative-x cancellation:
+        #   asinh(x) = sign(x) * asinh(|x|)
+        #   |x| >= 1: log(|x|) + log(1 + sqrt(1 + (1/|x|)^2))
+        #   |x| <  1: log1p(|x| + |x|^2 / (1 + sqrt(1 + |x|^2)))
+        # Works identically whether x is fp16, fp32, or fp32 later downcast to fp16.
+        np_dtype = get_numpy_type(x)
+        zero = np_dtype(0.0)
+        one = np_dtype(1.0)
+
+        u = mb.abs(x=x)
+        is_large = mb.greater_equal(x=u, y=one)
+
+        u_large = mb.select(cond=is_large, a=u, b=one)
+        inv_u = mb.real_div(x=one, y=u_large)
+        inv_u_sq = mb.mul(x=inv_u, y=inv_u)
+        large = mb.add(
+            x=mb.log(x=u_large),
+            y=mb.log(x=mb.add(x=one, y=mb.sqrt(x=mb.add(x=one, y=inv_u_sq)))),
+        )
+
+        u_small = mb.select(cond=is_large, a=zero, b=u)
+        u_small_sq = mb.mul(x=u_small, y=u_small)
+        w = mb.add(
+            x=u_small,
+            y=mb.real_div(x=u_small_sq, y=mb.add(x=one, y=mb.sqrt(x=mb.add(x=one, y=u_small_sq)))),
+        )
+        small = _stable_log1p(w, one)
+
+        mag = mb.select(cond=is_large, a=large, b=small)
+        context.add_result(op.results[0], mb.mul(x=mb.sign(x=x), y=mag))
 
     @register_composite_op("chlo.acosh")
     def _op_composite_chlo_acosh(self, context: TranslationContext, op: CompositeOp):
         x = context[op.inputs[0].get_name()]
-        # acosh(x) = log(x + sqrt(x^2 - 1))
-        x_sq = mb.mul(x=x, y=x)
-        x_sq_minus_1 = mb.sub(x=x_sq, y=1.0)
-        context.add_result(op.results[0], mb.log(x=mb.add(x=x, y=mb.sqrt(x=x_sq_minus_1))))
+        # Stable form avoiding x^2 overflow and cancellation near x = 1:
+        #   x >= 2: log(x) + log(1 + sqrt(1 - (1/x)^2))
+        #   x <  2: log1p((x - 1) + sqrt(x - 1) * sqrt(x + 1))
+        # Using sqrt(x - 1) * sqrt(x + 1) instead of sqrt((x - 1)*(x + 1)) also
+        # ensures x < 1 (including x < -1) yields NaN.
+        np_dtype = get_numpy_type(x)
+        one = np_dtype(1.0)
+        two = np_dtype(2.0)
+
+        is_large = mb.greater_equal(x=x, y=two)
+
+        x_large = mb.select(cond=is_large, a=x, b=two)
+        inv_x = mb.real_div(x=one, y=x_large)
+        inv_x_sq = mb.mul(x=inv_x, y=inv_x)
+        large = mb.add(
+            x=mb.log(x=x_large),
+            y=mb.log(x=mb.add(x=one, y=mb.sqrt(x=mb.sub(x=one, y=inv_x_sq)))),
+        )
+
+        x_small = mb.select(cond=is_large, a=two, b=x)
+        t = mb.sub(x=x_small, y=one)
+        w = mb.add(x=t, y=mb.mul(x=mb.sqrt(x=t), y=mb.sqrt(x=mb.add(x=x_small, y=one))))
+        small = _stable_log1p(w, one)
+
+        context.add_result(op.results[0], mb.select(cond=is_large, a=large, b=small))
 
     @register_stablehlo_op
     def op_return(self, context: TranslationContext, op: ReturnOp):
@@ -461,8 +541,9 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
     def op_round(self, context: TranslationContext, op: RoundOp):
         operand = context[op.operand.get_name()]
         if op.OPERATION_NAME == 'stablehlo.round_nearest_afz':
+            half = get_numpy_type(operand)(0.5)
             magnitude = mb.abs(x=operand)
-            shifted = mb.add(x=magnitude, y=0.5)
+            shifted = mb.add(x=magnitude, y=half)
             rounded_magnitude = mb.floor(x=shifted)
             result = mb.mul(x=rounded_magnitude, y=mb.sign(x=operand))
             context.add_result(op.result, result)
@@ -530,7 +611,25 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
     @register_stablehlo_op
     def op_expm1(self, context: TranslationContext, op: Expm1Op):
         operand = context[op.operand.get_name()]
-        cml_op = mb.add(x=mb.exp(x=operand), y=-1.0)
+        # exp(x) - 1 cancels catastrophically for small |x|. Kahan's trick:
+        #   u = exp(x); u == 1 -> x;  else (u - 1) * (x / log(u))
+        # The rounding error of u cancels between (u - 1) and log(u). Guard
+        # u == inf (x / log(u) -> inf / inf) and u - 1 == -1 (x / log(0) -> 0).
+        # The -1 passthrough also requires x < 0: CoreML's CPU backend evaluates
+        # exp(NaN) - 1 to -1, which would otherwise turn NaN inputs into -1.
+        np_dtype = get_numpy_type(operand)
+        one = np_dtype(1.0)
+        neg_one = np_dtype(-1.0)
+        u = mb.exp(x=operand)
+        um1 = mb.sub(x=u, y=one)
+        u_eq_one = mb.equal(x=u, y=one)
+        passthrough = mb.logical_or(
+            x=mb.logical_and(x=mb.equal(x=um1, y=neg_one), y=mb.less(x=operand, y=np_dtype(0.0))),
+            y=mb.equal(x=u, y=np_dtype(np.inf)),
+        )
+        log_u = mb.log(x=mb.select(cond=u_eq_one, a=np_dtype(np.e), b=u))
+        kahan = mb.mul(x=um1, y=mb.real_div(x=operand, y=log_u))
+        cml_op = mb.select(cond=u_eq_one, a=operand, b=mb.select(cond=passthrough, a=um1, b=kahan))
         context.add_result(op.result, cml_op)
 
     @register_stablehlo_op
@@ -585,7 +684,8 @@ class StableHloConverter(metaclass=StableHloOpsRegistry):
         # cbrt(x) = sign(x) * |x|^(1/3)
         # A plain `pow(x, 1/3)` would produce NaN for negative x.
         operand = context[op.operand.get_name()]
-        magnitude = mb.pow(x=mb.abs(x=operand), y=1.0 / 3.0)
+        one_third = get_numpy_type(operand)(1.0 / 3.0)
+        magnitude = mb.pow(x=mb.abs(x=operand), y=one_third)
         result = mb.mul(x=magnitude, y=mb.sign(x=operand))
         context.add_result(op.result, result)
 

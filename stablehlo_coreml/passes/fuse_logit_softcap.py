@@ -148,11 +148,20 @@ class fuse_logit_softcap(RewritePass):
         x, alpha, beta = match
 
         # `alpha`/`beta` are `const T`, with T the element type of `x`.
+        # Decline fusion if casting either constant overflows `x`'s dtype
+        # (e.g. `1 / fp16(1e-5) -> inf`, which turns `tanh(0 / 1e-5)` into NaN).
         dtype = types.nptype_from_builtin(x.dtype)
+        with np.errstate(over="ignore"):
+            alpha_val = dtype(alpha)
+            beta_val = dtype(beta)
+        if (np.isfinite(alpha) and not np.isfinite(alpha_val)) or (
+            np.isfinite(beta) and not np.isfinite(beta_val)
+        ):
+            return False
         capped = mb.scaled_tanh(
             x=x,
-            alpha=dtype(alpha),
-            beta=dtype(beta),
+            alpha=alpha_val,
+            beta=beta_val,
             before_op=op,
             name=op.outputs[0].name,
         )

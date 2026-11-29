@@ -115,9 +115,10 @@ def match_simple_reduce_window(body, inputs, init_values, window_dimensions, win
         case "max":
             pool_res = mb.max_pool(x=x_reshaped, kernel_sizes=spatial_kernel, strides=spatial_strides, pad_type="valid")
         case "min":
-            x_neg = mb.sub(x=0.0, y=x_reshaped)
+            zero = get_numpy_type(x_reshaped)(0.0)
+            x_neg = mb.sub(x=zero, y=x_reshaped)
             pool_res = mb.max_pool(x=x_neg, kernel_sizes=spatial_kernel, strides=spatial_strides, pad_type="valid")
-            pool_res = mb.sub(x=0.0, y=pool_res)
+            pool_res = mb.sub(x=zero, y=pool_res)
         case "add":
             weight = np.ones((1, 1) + tuple(spatial_kernel), dtype=np.float32 if is_int_or_bool else get_numpy_type(x))
             pool_res = mb.conv(x=x_reshaped, weight=weight, strides=spatial_strides, pad_type="valid")

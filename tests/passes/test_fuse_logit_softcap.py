@@ -11,7 +11,12 @@ from coremltools.converters.mil.testing_utils import (
     get_op_types_in_program,
 )
 
-from tests.utils import get_model_instruction_types, run_and_compare
+from tests.utils import (
+    _convert_hlo_module,
+    export_hlo_module,
+    get_model_instruction_types,
+    run_and_compare,
+)
 
 PASS_NAME = "common::fuse_logit_softcap"
 DCE_PASS_NAME = "common::dead_code_elimination"
@@ -93,6 +98,17 @@ class TestFuseLogitSoftcap:
         assert fused.alpha.val.dtype == np.float16
         assert np.isclose(fused.alpha.val, cap)
         assert fused.beta.val == beta
+
+    def test_fp16_beta_overflow_is_not_fused(self):
+        """When `1.0 / c` overflows fp16 to `inf`, decline fusion instead of emitting `beta=inf`."""
+        @mb.program(input_specs=[mb.TensorSpec(shape=(2, 8), dtype=types.fp16)])
+        def prog(x):
+            scaled = mb.real_div(x=x, y=np.float16(1e-5))
+            return mb.mul(x=mb.tanh(x=scaled), y=np.float16(1.0))
+
+        _apply(prog)
+        assert "scaled_tanh" not in get_op_types_in_program(prog)
+        assert "tanh" in get_op_types_in_program(prog)
 
     def test_arbitrary_scalings_are_fused(self):
         """``scaled_tanh`` is the matched expression, so no softcap shape is required."""
@@ -280,3 +296,18 @@ class TestFuseLogitSoftcapEndToEnd:
         assert ops.count("scaled_tanh") == 1
         assert ops.count("softmax") == 1
         assert "tanh" not in ops
+
+    def test_fp16_beta_overflow_stays_finite_at_zero(self):
+        """End-to-end: `tanh(x / fp16(1e-5)) * fp16(1.0)` must not fuse to `scaled_tanh(beta=inf)`."""
+        def f(x):
+            return jnp.tanh(x / jnp.float16(1e-5)) * jnp.float16(1.0)
+
+        x = jnp.array([-1.0, 0.0, 1.0], dtype=jnp.float16)
+        hlo = export_hlo_module(f, (x,))
+        _, cml_model = _convert_hlo_module(hlo)
+        assert "scaled_tanh" not in get_model_instruction_types(cml_model)
+        in_name = cml_model.get_spec().description.input[0].name
+        got = np.asarray(next(iter(cml_model.predict({in_name: np.array(x)}).values())))
+        assert np.all(np.isfinite(got)), f"Non-finite output: {got}"
+        expected = np.tanh(np.array(x, dtype=np.float32) / float(np.float16(1e-5)))
+        np.testing.assert_allclose(got, expected, atol=1e-2, rtol=1e-2)
