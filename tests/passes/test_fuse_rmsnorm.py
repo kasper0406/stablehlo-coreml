@@ -16,7 +16,7 @@ from coremltools.converters.mil.testing_utils import (
 from flax import nnx
 
 from tests.passes.helpers import apply_pass, ops_of_type
-from tests.utils import get_model_instruction_types, run_and_compare
+from tests.utils import get_model_instruction_types, run_and_compare, run_and_compare_specific_input
 
 PASS_NAME = "common::fuse_rmsnorm"
 # `mb.rsqrt`'s own epsilon, folded into the one the `add` contributes.
@@ -372,6 +372,26 @@ class TestFuseRmsNorm:
         _apply(prog)
         assert get_op_types_in_program(prog) == ops_after_first
 
+    def test_fp16_scale_factor_overflow_is_not_fused(self):
+        """When `sqrt(d) * scale` overflows fp16 (`> 65504`), skip fusion."""
+        @mb.program(input_specs=[mb.TensorSpec(shape=(1, 1, 4096), dtype=types.fp16)])
+        def prog(x):
+            return _rmsnorm(x, scale=np.float16(1500.0), epsilon=np.float16(1e-3))
+
+        _apply(prog)
+        assert "l2_norm" not in get_op_types_in_program(prog)
+        assert "rsqrt" in get_op_types_in_program(prog)
+
+    def test_fp16_epsilon_overflow_is_not_fused(self):
+        """When `d * eps` overflows fp16 (`> 65504`), skip fusion."""
+        @mb.program(input_specs=[mb.TensorSpec(shape=(1, 1, 4096), dtype=types.fp16)])
+        def prog(x):
+            return _rmsnorm(x, scale=np.float16(1.0), epsilon=np.float16(20.0))
+
+        _apply(prog)
+        assert "l2_norm" not in get_op_types_in_program(prog)
+        assert "rsqrt" in get_op_types_in_program(prog)
+
 
 def _jax_rmsnorm(x, scale=None, epsilon=EPSILON):
     """RMSNorm as a decoder writes it: fp32 statistics over an fp16 activation."""
@@ -432,6 +452,18 @@ class TestFuseRmsNormEndToEnd:
             rtol=1e-02,
         )
         assert get_model_instruction_types(cml_model).count("l2_norm") == 2
+
+    def test_fp16_large_scale_stays_finite_without_overflow_fusion(self):
+        """End-to-end fp16 RMSNorm where `sqrt(d) * scale > 65504` must stay finite."""
+        def fp16_rmsnorm(x):
+            eps = jnp.float16(1e-3)
+            scale = jnp.full((1, 1, 1024), 3000.0, dtype=jnp.float16)
+            var = jnp.mean(x * x, axis=-1, keepdims=True, dtype=jnp.float16)
+            return x * jax.lax.rsqrt(var + eps) * scale
+
+        x = jnp.full((1, 1, 1024), 0.25, dtype=jnp.float16)
+        cml_model = run_and_compare_specific_input(fp16_rmsnorm, (x,), atol=50.0, rtol=2e-2)
+        assert "l2_norm" not in get_model_instruction_types(cml_model)
 
 
 
