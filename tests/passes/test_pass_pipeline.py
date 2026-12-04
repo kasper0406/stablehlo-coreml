@@ -64,6 +64,24 @@ def test_late_fusion_passes_run_after_fuse_reduce_mean():
     assert passes[anchor:anchor + len(LATE_FUSION_PASSES)] == LATE_FUSION_PASSES
 
 
+def test_fuse_layernorm_runs_before_fuse_rmsnorm():
+    """A layer norm's tail is an RMSNorm of the centered value; the layer norm
+    has to be matched first or `fuse_rmsnorm` takes it apart."""
+    passes = build_pass_pipeline().passes
+    assert passes.index("common::fuse_reduce_mean") < passes.index("common::fuse_layernorm")
+    assert passes.index("common::fuse_layernorm") < passes.index("common::fuse_rmsnorm")
+
+
+def test_fuse_matmul_to_linear_runs_after_attention_fusion():
+    """`fuse_attention_to_sdpa` matches `matmul` pairs, and coremltools'
+    `fuse_matmul_weight_bias` should only see what this pass left behind."""
+    passes = build_pass_pipeline().passes
+    linear = passes.index("common::fuse_matmul_to_linear")
+    assert passes.index("common::fuse_attention_to_sdpa") < linear
+    assert linear < passes.index("common::fuse_matmul_weight_bias")
+    assert linear < passes.index("common::add_fp16_cast")
+
+
 def test_build_pass_pipeline_returns_distinct_objects():
     first = build_pass_pipeline()
     second = build_pass_pipeline()

@@ -268,12 +268,14 @@ class TestFuseReduceKeepDimsEndToEnd:
         assert "reshape" not in ops
 
     def test_mean_and_variance_become_reduce_means(self):
-        def layer_norm(x):
+        # The statistics are outputs themselves: a complete layer norm would be
+        # fused into a single `layer_norm` by `fuse_layernorm` downstream.
+        def layer_norm_statistics(x):
             mean = jnp.mean(x, axis=-1, keepdims=True)
             var = jnp.mean((x - mean) ** 2, axis=-1, keepdims=True)
-            return (x - mean) * jax.lax.rsqrt(var + 1e-6)
+            return mean, var
 
-        cml_model = run_and_compare(layer_norm, [jax.ShapeDtypeStruct((2, 8, 16), jnp.float32)])
+        cml_model = run_and_compare(layer_norm_statistics, [jax.ShapeDtypeStruct((2, 8, 16), jnp.float32)])
         ops = get_model_instruction_types(cml_model)
         assert ops.count("reduce_mean") == 2
         assert "reduce_sum" not in ops

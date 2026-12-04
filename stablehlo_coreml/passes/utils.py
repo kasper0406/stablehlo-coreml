@@ -14,7 +14,9 @@ from . import broadcast_select_operands as _broadcast_select_operands  # noqa: F
 from . import fuse_attention_to_sdpa as _fuse_attention_to_sdpa  # noqa: F401
 from . import fuse_gelu_erfc as _fuse_gelu_erfc  # noqa: F401
 from . import fuse_gelu_tanh as _fuse_gelu_tanh  # noqa: F401
+from . import fuse_layernorm as _fuse_layernorm  # noqa: F401
 from . import fuse_logit_softcap as _fuse_logit_softcap  # noqa: F401
+from . import fuse_matmul_to_linear as _fuse_matmul_to_linear  # noqa: F401
 from . import fuse_reduce_keep_dims as _fuse_reduce_keep_dims  # noqa: F401
 from . import fuse_rmsnorm as _fuse_rmsnorm  # noqa: F401
 from . import remove_broadcast_tiles as _remove_broadcast_tiles  # noqa: F401
@@ -61,6 +63,12 @@ FUSION_PASSES: list[str] = [
     _DCE,
     "common::fuse_gelu_tanh",
     _DCE,
+    # Last: `fuse_attention_to_sdpa` matches `matmul` pairs, so the dense layers
+    # turn into `linear` only once attention has been fused. Right after this
+    # group, coremltools' `fuse_matmul_weight_bias` / `fuse_linear_bias` handle
+    # whatever is left.
+    "common::fuse_matmul_to_linear",
+    _DCE,
 ]
 
 # Late fusion passes. They run right *after* `common::fuse_reduce_mean`, because
@@ -75,8 +83,14 @@ FUSION_PASSES: list[str] = [
 # after `common::fuse_reduce_mean` has folded `reduce_sum -> mul(1/N)` into a
 # single `reduce_mean` does the reshape sit directly on the reduction -- which is
 # exactly the position this group runs in.
+#
+# `fuse_layernorm` runs before `fuse_rmsnorm`: a layer norm's tail
+# `d * rsqrt(mean(d * d) + eps)` is an RMSNorm of the centered `d`, which
+# `fuse_rmsnorm` would otherwise split off into `sub` + `l2_norm`.
 LATE_FUSION_PASSES: list[str] = [
     "common::fuse_reduce_keep_dims",
+    _DCE,
+    "common::fuse_layernorm",
     _DCE,
     "common::fuse_rmsnorm",
     _DCE,
